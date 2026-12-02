@@ -661,6 +661,14 @@ def attach(app, bridge, web_dir):
         # 飞牛音乐吐的是原始文件，本地曲目多为 flac：设备只吃 mp3/m4a，
         # 其余格式当场转 mp3 推过去，否则设备读几 MB 就自己断流。
         need_tc = kind in ("ape", "ogg", "wma", "wv")
+        # ?start=N：设备不支持 seek，只能让服务端从第 N 秒开始切一段推过去。
+        # 必须在下面两条 FileResponse 之前取 —— 它们处理完就 return 了，解析
+        # 写在推流分支里等于从没生效（2026-12-02 实测：带 start=30 与不带
+        # 返回的 Content-Range 完全相同，日志 63 次「on 落盘」、0 次「on 续播」）。
+        try:
+            start = max(0.0, float(request.query.get("start") or 0))
+        except ValueError:
+            start = 0.0
         # 飞牛曲库每条曲目就是磁盘上的本地文件（track.audio_file_id ->
         # audio_file.path）：拿到真实路径就直接按文件交付，不下载、不落盘，
         # 后缀与内容天然一致，和本地曲库 `/m/` 走同一条 FileResponse 路径。
@@ -671,6 +679,16 @@ def attach(app, bridge, web_dir):
                 _ok = (bool(_jf.get("exists")) and bool(_lp)
                        and str(_jf.get("suffix") or "").lower() == kind)
                 if _ok:
+                    await _sync_gate(request, "on/%s" % stem)
+                    if start > 0:
+                        _ce = "." + str(_jf.get("suffix") or kind
+                                        or "mp3").lstrip(".")
+                        _c = await _clip(_lp, start, _ce)
+                        if _c:
+                            log.info("on 本地续播 %s 从 %.1fs", stem, start)
+                            return web.FileResponse(
+                                _c, headers={"Cache-Control": "no-store"})
+                        log.warning("on 本地切片失败，改从头播 %s", stem)
                     log.info("on 本地直出 %s (%s)", stem, _lp)
                     return web.FileResponse(
                         _lp, headers={"Cache-Control": "no-store"})
@@ -689,6 +707,14 @@ def attach(app, bridge, web_dir):
         if not need_tc:
             _p = await _fn_cache(info["url"], stem, info.get("type") or "mp3")
             if _p:
+                await _sync_gate(request, "on/%s" % stem)
+                if start > 0:
+                    _c = await _clip(_p, start, os.path.splitext(_p)[1] or ".mp3")
+                    if _c:
+                        log.info("on 落盘续播 %s 从 %.1fs", stem, start)
+                        return web.FileResponse(
+                            _c, headers={"Cache-Control": "no-store"})
+                    log.warning("on 落盘切片失败，改从头播 %s", stem)
                 log.info("on 落盘 %s (%s %.1fMB)", stem, kind,
                          os.path.getsize(_p) / 1048576.0)
                 return web.FileResponse(
