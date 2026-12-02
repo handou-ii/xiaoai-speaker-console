@@ -6,3 +6,6 @@ qrcode>=7.4
 pycryptodome>=3.19
 tzlocal>=5.0
 mutagen>=1.47
+# 断点续播要用：从第 N 秒切一段推给音箱（-c copy，不重编码）
+# 用 wheel 自带的静态 ffmpeg，比 apt 装 ffmpeg 小约 90MB
+imageio-ffmpeg>=0.5

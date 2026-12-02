@@ -5,6 +5,12 @@
   const state = {
     playing: false,
     paused: false,
+    pos: 0,
+    dur: 0,
+    basePos: 0,
+    baseAt: 0,
+    dragPos: null,
+    dragging: false,
     mode: 'shuffle',
     artistLoaded: false,
     qrTimer: null,
@@ -16,6 +22,11 @@
 
   // ---------- 基础 ----------
   async function api(path, body, method) {
+    // 多设备：所有接口都带上当前选中的设备，否则操作和显示全落到默认那台
+    const dev = localStorage.getItem('wbDev') || '';
+    if (dev && !/[?&]dev=/.test(path)) {
+      path += (path.includes('?') ? '&' : '?') + 'dev=' + encodeURIComponent(dev);
+    }
     const opt = { method: method || (body === undefined ? 'GET' : 'POST') };
     if (body !== undefined) {
       opt.headers = { 'Content-Type': 'application/json' };
@@ -54,7 +65,22 @@
   }
 
   // ---------- 状态刷新 ----------
+  // 防重入：一次刷新里除了 /api/state 还要串行拉队列/历史/链路，设备忙时
+  // 一轮可能超过 2.5 秒，定时器就叠出多轮并发请求。旧响应晚到会把新状态
+  // 覆盖掉 —— 表现就是「刚显示正在放的这首，一下又跳回上一首」
+  // （2026-11-22 18:57 实测）。
+  let _stateBusy = false;
   async function refreshState() {
+    if (_stateBusy) return;
+    _stateBusy = true;
+    try {
+      await _refreshStateInner();
+    } finally {
+      _stateBusy = false;
+    }
+  }
+
+  async function _refreshStateInner() {
     let d;
     try {
       d = await api('/api/state');
@@ -109,8 +135,11 @@
     const modeName = { seq: '顺序', shuffle: '随机', loop: '循环', one: '单曲' }[p.mode] || p.mode;
     $('queue-pos').textContent = p.total
       ? p.index + ' / ' + p.total + ' · ' + modeName : '—';
-    $('progress-fill').style.width = p.total
-      ? ((p.index / p.total) * 100).toFixed(1) + '%' : '0%';
+    state.dur = Number(p.dur || 0);
+    state.basePos = Number(p.pos || 0);
+    state.baseAt = Date.now();
+    if (!state.dragging) state.pos = state.basePos;
+    paintProgress();
     $('progress-row').style.display = p.total ? '' : 'none';
 
     document.querySelectorAll('.modebtn').forEach((b) => {
@@ -128,7 +157,78 @@
 
     refreshQueue();
     refreshHistory();
+    refreshLink();
   }
+
+  function fmtClock(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+  }
+
+  // 进度条走「本曲第几秒 / 本曲多长」，队列序号留在右侧
+  function paintProgress() {
+    const fill = $('progress-fill');
+    if (!fill) return;
+    const dur = state.dur || 0;
+    const sec = (state.dragging && state.dragPos != null) ? state.dragPos : state.pos;
+    const ratio = dur > 0 ? Math.min(1, Math.max(0, sec / dur)) : 0;
+    fill.style.width = (ratio * 100).toFixed(2) + '%';
+    const lab = $('prog-time');
+    if (lab) lab.textContent = dur > 0 ? fmtClock(sec) + ' / ' + fmtClock(dur) : '0:00';
+  }
+
+  function tickProgress() {
+    if (state.dragging || !state.playing || !state.dur) return;
+    state.pos = Math.min(state.basePos + (Date.now() - state.baseAt) / 1000, state.dur);
+    paintProgress();
+  }
+
+  // 拖拽：松手后由服务端从那一秒重推一条音频（小爱没有设备端 seek）
+  (() => {
+    const bar = $('prog-bar');
+    if (!bar) return;
+    const ratioAt = (ev) => {
+      const r = bar.getBoundingClientRect();
+      if (!r.width) return 0;
+      return Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+    };
+    const showAt = (ev) => {
+      state.dragPos = ratioAt(ev) * (state.dur || 0);
+      paintProgress();
+    };
+    const onMove = (ev) => {
+      if (!state.dragging) return;
+      showAt(ev);
+      ev.preventDefault();
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      if (!state.dragging) return;
+      state.dragging = false;
+      bar.classList.remove('dragging');
+      const sec = Math.round(state.dragPos || 0);
+      state.dragPos = null;
+      state.pos = sec;
+      state.basePos = sec;
+      state.baseAt = Date.now();
+      paintProgress();
+      api('/api/seek', { sec })
+        .then(() => setTimeout(refreshState, 700))
+        .catch(() => setTimeout(refreshState, 300));
+    };
+    bar.addEventListener('pointerdown', (ev) => {
+      if (!state.dur) return;
+      if (ev.button != null && ev.button !== 0) return;
+      ev.preventDefault();
+      state.dragging = true;
+      bar.classList.add('dragging');
+      showAt(ev);
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp, { once: true });
+      window.addEventListener('pointercancel', onUp, { once: true });
+    });
+    setInterval(tickProgress, 500);
+  })();
 
   async function refreshQueue() {
     let d;
@@ -181,6 +281,64 @@
           ${a ? `<div class="log-a">${esc(a)}</div>` : ''}
         </div>
         <span class="log-ms ${it.ms > 12000 ? 'slow' : ''}">${ms}</span>
+      </div>`;
+    }).join('');
+  }
+
+  // ---------- 链路面板 ----------
+  // 数据全部来自设备自己发起的请求（取指令 / 拉音频），所以这里显示的是
+  // 「设备真的连上了」，不是控制台一厢情愿的判断。
+  async function refreshLink() {
+    let d;
+    try { d = await api('/api/link'); } catch (e) { return; }
+    const dev = d.device || {};
+    const nas = d.nas || {};
+    const seen = typeof dev.seen === 'number' ? dev.seen : -1;
+    const beat = seen >= 0 && seen < 10;
+
+    $('link-dev-ip').textContent = dev.ip && dev.ip !== '—' ? dev.ip : '地址未知';
+    $('link-dev-hint').textContent = seen >= 0 ? ('心跳 ' + seen + ' 秒前') : '还没连上';
+    $('lnode-dev').dataset.state = beat ? 'ok' : 'bad';
+    $('lnode-nas').dataset.state = 'ok';
+    $('link-nas-ip').textContent = nas.ip || '—';
+
+    $('lwire').dataset.state = beat ? 'ok' : 'bad';
+    $('link-wire').textContent = beat
+      ? ('心跳 ' + seen + 's')
+      : (seen >= 0 ? ('断 ' + seen + 's') : '无心跳');
+    $('link-tag').textContent = beat ? '链路通' : '链路断';
+    $('link-tag').dataset.state = beat ? 'ok' : 'bad';
+
+    const box = $('link-channels');
+    box.innerHTML = (d.channels || []).map((c) => {
+      const st = c.state || (c.ok ? 'ok' : 'bad');
+      return `
+      <div class="lchan" data-state="${st}">
+        <i class="dot"></i>
+        <span class="lchan-name">${esc(c.name)}</span>
+        <span class="lchan-path">${esc(c.path)}</span>
+        <span class="lchan-detail">${esc(c.detail)}</span>
+      </div>`;
+    }).join('');
+
+    const evs = (d.events || []).slice().reverse();
+    $('link-ev-count').textContent = evs.length + ' 条';
+    const evBox = $('link-events');
+    if (!evs.length) {
+      evBox.innerHTML = '<div class="empty">还没有链路记录</div>';
+      return;
+    }
+    evBox.innerHTML = evs.map((ev) => {
+      const t = new Date(ev.t * 1000);
+      const hh = String(t.getHours()).padStart(2, '0') + ':' +
+                 String(t.getMinutes()).padStart(2, '0') + ':' +
+                 String(t.getSeconds()).padStart(2, '0');
+      const down = ev.dir === 'nas>dev';
+      const kindName = { cmd: '指令', audio: '音频', voice: '语音' }[ev.kind] || '事件';
+      return `<div class="log-item lkev" data-dir="${down ? 'down' : 'up'}">
+        <span class="log-time">${hh}</span>
+        <span class="log-badge ${ev.kind === 'cmd' ? 'cmd' : 'act'}">${esc(kindName)}</span>
+        <div class="log-body"><div class="log-q">${down ? '→ ' : '← '}${esc(ev.text)}</div></div>
       </div>`;
     }).join('');
   }
@@ -466,7 +624,27 @@
 
   async function loadWake() {
     try { renderWake(await api('/api/wake')); } catch (e) { /* 老版本后端没有就忽略 */ }
+    // 唤醒后的应答语（进/出会话各一句）
+    try {
+      const s = await api('/api/session');
+      if (document.activeElement !== $('sess-enter')) $('sess-enter').value = s.enter_reply || '';
+      if (document.activeElement !== $('sess-exit')) $('sess-exit').value = s.exit_reply || '';
+    } catch (e) { /* 会话模块没启用就留空 */ }
   }
+
+  $('btn-reply-save').onclick = async () => {
+    try {
+      const d = await api('/api/session', {
+        enter_reply: $('sess-enter').value.trim(),
+        exit_reply: $('sess-exit').value.trim(),
+      });
+      if (d && d.ok === false) return toast(d.error || '保存失败', true);
+      toast('应答语已保存');
+      loadWake();
+    } catch (e) {
+      toast('保存失败：' + e.message, true);
+    }
+  };
 
   $('btn-wake-save').onclick = async () => {
     wakeTags.commit();
@@ -541,6 +719,9 @@
   const ACTION_FIELDS = {
     play: ['query', 'mode', 'limit'],
     play_folder: ['path', 'query', 'mode', 'limit'],
+    play_playlist: ['name', 'mode'],
+    play_daily: [],
+    play_online: ['query', 'limit', 'mode'],
     pause: [], resume: [], next: [], prev: [], stop: [],
     volume: ['value', 'delta'],
     mode: ['mode'],
@@ -549,6 +730,8 @@
   };
   const ACTION_LABEL = {
     play: '播放（搜索词）', play_folder: '只播某个文件夹',
+    play_playlist: '播放在线歌单', play_daily: '播放每日推荐（在线）',
+    play_online: '在线搜歌播放',
     pause: '暂停', resume: '继续', next: '下一首', prev: '上一首',
     stop: '停止', volume: '音量', mode: '播放模式', say: '只说一句',
     status: '报当前播放', rescan: '重建曲库索引', openclaw: '转给 OpenClaw',
@@ -559,12 +742,22 @@
     const type = $('cmd-action').value;
     const need = ACTION_FIELDS[type] || [];
     const map = {
-      path: 'f-path', query: 'f-query', mode: 'f-mode', limit: 'f-limit',
-      value: 'f-value', delta: 'f-delta', text: 'f-text',
+      path: 'f-path', name: 'f-name', query: 'f-query', mode: 'f-mode',
+      limit: 'f-limit', value: 'f-value', delta: 'f-delta', text: 'f-text',
     };
     Object.entries(map).forEach(([k, id]) => {
       $(id).hidden = !need.includes(k);
     });
+    // 同一组字段在不同动作下意思不一样，占位提示跟着变
+    const q = $('cmd-query');
+    const h = $('f-limit').querySelector('.hint');
+    if (type === 'play_online') {
+      q.placeholder = '歌名或歌手，必填';
+      if (h) h.textContent = '按歌手搜时连播几首';
+    } else {
+      q.placeholder = '留空＝整个文件夹';
+      if (h) h.textContent = '0＝整个文件夹';
+    }
   }
 
   async function loadCommands() {
@@ -658,6 +851,7 @@
     const type = a.type && ACTION_FIELDS[a.type] ? a.type : 'play';
     $('cmd-action').value = type;
     $('cmd-path').value = a.path || '';
+    $('cmd-plname').value = a.name || '';
     $('cmd-query').value = a.query || '';
     $('cmd-mode').value = a.mode || 'seq';
     $('cmd-limit').value = a.limit != null ? a.limit : 30;
@@ -677,7 +871,25 @@
     $('cmd-name').focus();
   };
   $('btn-cmd-cancel').onclick = () => { $('cmd-editor').hidden = true; state.editing = null; };
-  $('cmd-action').onchange = syncFields;
+
+  // 新建时选了在线动作，自动带一套说法，省得自己一条条填（仍可改）
+  const CMD_TEMPLATE = {
+    play_playlist: { name: '播放我的在线歌单',
+                     patterns: ['播放在线歌单', '放我喜欢的音乐', '播放我的歌单'] },
+    play_daily: { name: '播放每日推荐',
+                  patterns: ['播放每日推荐', '放每日推荐', '今天听什么'] },
+    play_online: { name: '在线搜歌播放',
+                   patterns: ['在线播放', '在线搜歌'] },
+  };
+
+  function applyTemplate() {
+    const t = CMD_TEMPLATE[$('cmd-action').value];
+    if (!t || state.editing || cmdPatterns.length) return;
+    if (!$('cmd-name').value.trim()) $('cmd-name').value = t.name;
+    addPatterns(t.patterns.join(','));
+  }
+
+  $('cmd-action').onchange = () => { syncFields(); applyTemplate(); };
 
   $('btn-cmd-save').onclick = async () => {
     const type = $('cmd-action').value;
@@ -692,6 +904,19 @@
       action.limit = Number.isFinite(lim) ? lim : 0;
     }
     if (type === 'play_folder') action.path = $('cmd-path').value.trim();
+    if (type === 'play_playlist') {
+      action.name = $('cmd-plname').value.trim();
+      action.mode = $('cmd-mode').value;
+    }
+    if (type === 'play_online') {
+      const q = $('cmd-query').value.trim();
+      if (!q) { $('cmd-err').textContent = '在线搜歌必须填搜索词'; return; }
+      action.query = q;
+      const raw = $('cmd-limit').value.trim();
+      const lim = raw === '' ? 5 : Number(raw);
+      action.limit = Number.isFinite(lim) && lim > 0 ? lim : 5;
+      action.mode = $('cmd-mode').value;
+    }
     if (type === 'volume') {
       action.value = num('cmd-value');
       const delta = num('cmd-delta');
@@ -1019,13 +1244,17 @@
   $('btn-prev').onclick = () => act('/api/prev', {});
   $('btn-next').onclick = () => act('/api/next', {});
   $('btn-stop').onclick = () => act('/api/stop', {}, '已停止');
+  // 继续播放带 manual：设备端 listen.sh 每轮收尾也打 /api/resume，但它不带
+  // 这个标记，后端据此区分「用户点了继续」与「播报收尾自动接回」—— 前者
+  // 无条件接回，后者仍走严格判定，避免用户说「暂停播放」后被收尾链路撤销。
   $('btn-playpause').onclick = () => state.playing
     ? act('/api/pause', {}, '已暂停')
-    : act('/api/resume', {}, '继续播放');
+    : act('/api/resume', { manual: true }, '继续播放');
   $('btn-refresh').onclick = async () => {
     $('btn-refresh').classList.add('spin');
     await refreshState();
     loadMi();
+    loadStats();
     setTimeout(() => $('btn-refresh').classList.remove('spin'), 400);
   };
 
@@ -1106,7 +1335,518 @@
     }).join('');
   }
 
+  // ---------- 在线音乐（飞牛音源扩展） ----------
+  let onQrTimer = null;
+
+  function drawQr(text) {
+    const cv = $('on-qr');
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    try {
+      const qr = qrcode(0, 'M');
+      qr.addData(text);
+      qr.make();
+      const n = qr.getModuleCount();
+      const quiet = 4;                     // 四周留 4 格静区，扫描器才认
+      const cell = Math.floor(cv.width / (n + quiet * 2));
+      const off = Math.floor((cv.width - cell * (n + quiet * 2)) / 2) + cell * quiet;
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      ctx.fillStyle = '#000';
+      for (let r = 0; r < n; r += 1) {
+        for (let c = 0; c < n; c += 1) {
+          if (qr.isDark(r, c)) ctx.fillRect(off + c * cell, off + r * cell, cell, cell);
+        }
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  async function startOnlineQr() {
+    clearTimeout(onQrTimer);
+    const hint = $('on-qr-hint');
+    hint.textContent = '正在生成…';
+    let d;
+    try { d = await api('/api/online/qr', {}); } catch (e) {
+      hint.textContent = '生成失败：' + e.message;
+      return;
+    }
+    if (!d.ok) { hint.textContent = d.error || '生成失败'; return; }
+    if (!drawQr(d.url)) { hint.textContent = '二维码绘制失败'; return; }
+    hint.textContent = '等待扫码…';
+    pollQr(d.key, Date.now());
+  }
+
+  async function pollQr(key, t0) {
+    clearTimeout(onQrTimer);
+    let d;
+    try { d = await api('/api/online/qr?key=' + encodeURIComponent(key)); }
+    catch (e) { onQrTimer = setTimeout(() => pollQr(key, t0), 2000); return; }
+    // 二维码 5 分钟就死，前端自己先收手，别一直空转打在线接口
+    if (Date.now() - t0 > 300000) {
+      $('on-qr-hint').textContent = '二维码超时，点「刷新二维码」';
+      return;
+    }
+    if (d.code === 803) {
+      $('on-qr-hint').textContent = '登录成功';
+      toast('在线音乐已登录');
+      loadOnline();
+      return;
+    }
+    if (d.code === 800) {
+      $('on-qr-hint').textContent = '二维码已过期，点「刷新二维码」';
+      return;
+    }
+    $('on-qr-hint').textContent = d.code === 802 ? '手机上点一下确认' : '等待扫码…';
+    onQrTimer = setTimeout(() => pollQr(key, t0), 2000);
+  }
+
+  async function loadOnline() {
+    let d;
+    try { d = await api('/api/online/me'); } catch (e) { return; }
+    const acc = d.account || {};
+    const tag = $('on-tag');
+    if (!acc.logged) {
+      tag.textContent = '未登录';
+      tag.className = 'tag';
+      $('btn-on-logout').hidden = true;
+      $('on-login').hidden = false;
+      $('on-main').hidden = true;
+      if (!$('on-qr-hint').textContent) startOnlineQr();
+      return;
+    }
+    clearTimeout(onQrTimer);
+    tag.textContent = (acc.nickname || '已登录') + (acc.vip ? ' · 会员' : '');
+    tag.className = 'tag live';
+    $('btn-on-logout').hidden = false;
+    $('on-login').hidden = true;
+    $('on-main').hidden = false;
+    // 先问后端哪些能力真的可用。当前发布不带下载路由时，不显示下载控件，
+    // 也不轮询必然 404 的状态接口。
+    try {
+      const caps = await api('/api/online/providers');
+      const ne = (caps.providers || []).find((p) => p.id === 'netease') || {};
+      setDlAvailable(!!ne.download);
+    } catch (e) {
+      setDlAvailable(false);
+    }
+    if (onDlAvailable) {
+      loadDlCfg();
+      loadDlStatus();
+      if (!onDlTimer) onDlTimer = setInterval(loadDlStatus, 3000);
+    }
+  }
+
+  async function onlineSearch() {
+    const q = $('on-search').value.trim();
+    const box = $('on-results');
+    if (!q) { box.innerHTML = '<div class="empty">输入关键词搜索在线曲库</div>'; return; }
+    box.innerHTML = '<div class="empty">搜索中…</div>';
+    let d;
+    try { d = await api('/api/online/search', { q, limit: 30 }); }
+    catch (e) { box.innerHTML = '<div class="empty">搜索失败</div>'; return; }
+    if (!d.ok) {
+      box.innerHTML = '<div class="empty">' + esc(d.error || '搜索失败') + '</div>';
+      return;
+    }
+    onRows = d.tracks || [];
+    onRender(onRows, '没有搜到');
+  }
+
+  // ---------- 三个来源：搜索 / 歌单 / 每日推荐 ----------
+  let onView = 'search';
+  let onRows = [];          // 当前列表的行，播放/下载都按这个取
+  let onListName = '';      // 当前打开的歌单名
+  let onDlTimer = null;
+  // 下载能力由后端明确声明；接口缺失时隐藏下载入口，避免用户点到 404。
+  // 后端实现恢复后，下面的控件和处理逻辑会自动重新生效。
+  let onDlAvailable = false;
+
+  function setDlAvailable(ok) {
+    onDlAvailable = !!ok;
+    const all = $('btn-on-dlall');
+    const bar = $('on-dlbar');
+    if (all) all.hidden = !onDlAvailable;
+    if (bar) bar.hidden = !onDlAvailable;
+    document.querySelectorAll('.on-dl').forEach((b) => {
+      b.hidden = !onDlAvailable;
+    });
+  }
+
+  function onRowHtml(t) {
+    const mm = Math.floor((t.duration || 0) / 60);
+    const ss = String((t.duration || 0) % 60).padStart(2, '0');
+    const tail = t.duration ? ' · ' + mm + ':' + ss : '';
+    const vip = t.fee === 1 || t.fee === 4 ? ' · 会员' : '';
+    return `<div class="row" data-nid="${esc(t.id)}" data-name="${esc(t.name)}"
+        data-artist="${esc(t.artist)}" data-album="${esc(t.album || '')}"
+        data-dur="${t.duration || 0}">
+      <div class="body">
+        <div class="t">${esc(t.name)}</div>
+        <div class="s">${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''}${tail}${vip}</div>
+      </div>
+      <button class="mini-btn on-dl" data-act="dl" title="下载到本地" hidden>下</button>
+    </div>`;
+  }
+
+  function onRender(rows, emptyText) {
+    const box = $('on-results');
+    if (!rows || !rows.length) {
+      box.innerHTML = '<div class="empty">' + esc(emptyText || '没有内容') + '</div>';
+      return;
+    }
+    box.innerHTML = rows.map(onRowHtml).join('');
+  }
+
+  function rowItem(row) {
+    return {
+      id: row.dataset.nid, name: row.dataset.name || '',
+      artist: row.dataset.artist || '', album: row.dataset.album || '',
+      duration: parseInt(row.dataset.dur, 10) || 0,
+    };
+  }
+
+  function onSetView(view) {
+    onView = view;
+    document.querySelectorAll('#on-tabs .seg-btn').forEach((b) => {
+      b.classList.toggle('on', b.dataset.src === view);
+    });
+    $('on-search-bar').hidden = view !== 'search';
+    $('on-list-bar').hidden = view === 'playlist';
+    if (view === 'search') {
+      $('on-results').innerHTML = '<div class="empty">输入关键词搜索在线曲库</div>';
+      $('on-list-title').textContent = '';
+    } else if (view === 'daily') {
+      $('on-list-title').textContent = '今日推荐';
+      loadDaily();
+    } else {
+      $('on-list-title').textContent = '我的歌单';
+      loadPlaylists();
+    }
+  }
+
+  async function loadPlaylists() {
+    const box = $('on-results');
+    box.innerHTML = '<div class="empty">读取歌单…</div>';
+    let d;
+    try { d = await api('/api/online/playlists', {}); }
+    catch (e) { box.innerHTML = '<div class="empty">读取失败</div>'; return; }
+    if (!d.ok) { box.innerHTML = '<div class="empty">' + esc(d.error || '读取失败') + '</div>'; return; }
+    const rows = d.playlists || [];
+    if (!rows.length) { box.innerHTML = '<div class="empty">这个账号没有歌单</div>'; return; }
+    box.innerHTML = rows.map((p) => `<div class="row" data-pid="${esc(p.id)}"
+        data-pname="${esc(p.name)}">
+      <div class="body">
+        <div class="t">${esc(p.name)}</div>
+        <div class="s">${p.count} 首${p.creator ? ' · ' + esc(p.creator) : ''}</div>
+      </div>
+      <span class="tag">打开</span>
+    </div>`).join('');
+  }
+
+  async function openPlaylist(pid, name) {
+    const box = $('on-results');
+    box.innerHTML = '<div class="empty">读取曲目…</div>';
+    let d;
+    try { d = await api('/api/online/playlist', { id: pid, name }); }
+    catch (e) { box.innerHTML = '<div class="empty">读取失败</div>'; return; }
+    if (!d.ok) { box.innerHTML = '<div class="empty">' + esc(d.error || '读取失败') + '</div>'; return; }
+    onRows = d.tracks || [];
+    onListName = name || '';
+    $('on-list-bar').hidden = false;
+    $('on-list-title').textContent = onListName + ' · ' + onRows.length + ' 首';
+    onRender(onRows, '歌单是空的');
+  }
+
+  async function loadDaily() {
+    const box = $('on-results');
+    box.innerHTML = '<div class="empty">读取今日推荐…</div>';
+    let d;
+    try { d = await api('/api/online/daily', {}); }
+    catch (e) { box.innerHTML = '<div class="empty">读取失败</div>'; return; }
+    if (!d.ok) { box.innerHTML = '<div class="empty">' + esc(d.error || '读取失败') + '</div>'; return; }
+    onRows = d.tracks || [];
+    onRender(onRows, '今天没有推荐');
+  }
+
+  async function playRows(rows) {
+    if (!rows || !rows.length) return;
+    toast('推送中…');
+    let d;
+    try { d = await api('/api/online/play_batch', { tracks: rows, mode: 'seq' }); }
+    catch (e) { toast('推送失败：' + e.message, true); return; }
+    if (!d.ok) { toast(d.error || '播放失败', true); return; }
+    toast('正在播放：' + (rows[0].name || ''));
+    refreshState();
+  }
+
+  async function downloadRows(rows) {
+    if (!onDlAvailable) {
+      toast('当前版本未启用下载入库', true);
+      return;
+    }
+    if (!rows || !rows.length) return;
+    let d;
+    try { d = await api('/api/online/download', { tracks: rows }); }
+    catch (e) { toast('排入下载失败：' + e.message, true); return; }
+    if (!d.ok) { toast(d.error || '下载失败', true); return; }
+    toast(d.queued ? '已排入下载 ' + d.queued + ' 首' : '都已存在或已在队列');
+    loadDlStatus();
+  }
+
+  async function loadDlCfg() {
+    if (!onDlAvailable) return;
+    let d;
+    try { d = await api('/api/online/config'); } catch (e) { return; }
+    if (!d.ok) return;
+    const dl = (d.online || {}).download || {};
+    $('on-dl-enable').checked = !!dl.enable;
+    $('on-dl-quality').value = dl.quality || 'exhigh';
+  }
+
+  async function saveDlCfg() {
+    if (!onDlAvailable) return;
+    let d;
+    try {
+      d = await api('/api/online/config', { download: {
+        enable: $('on-dl-enable').checked,
+        quality: $('on-dl-quality').value,
+      }});
+    } catch (e) { toast('设置保存失败', true); return; }
+    if (!d.ok) { toast(d.error || '设置保存失败', true); return; }
+    toast('下载设置已更新');
+    loadDlStatus();
+  }
+
+  async function loadDlStatus() {
+    if (!onDlAvailable) return;
+    let d;
+    try { d = await api('/api/online/download/status'); } catch (e) { return; }
+    const s = (d && d.status) || {};
+    const el = $('on-dl-status');
+    if (!el) return;
+    if (!s.enabled) { el.textContent = '下载已关闭'; return; }
+    const parts = [];
+    if (s.current) parts.push('下载中：' + (s.current.name || ''));
+    if (s.queued) parts.push('队列 ' + s.queued);
+    if (s.done) parts.push('已完成 ' + s.done);
+    if (!s.writable) parts.push('目录不可写，暂存应用目录');
+    if (s.used_mb) parts.push(s.used_mb + ' MB');
+    el.textContent = parts.join(' · ') || '';
+  }
+
+  $('btn-on-qr').onclick = () => {
+    $('on-qr-hint').textContent = '';
+    startOnlineQr();
+  };
+  $('btn-on-search').onclick = onlineSearch;
+  $('on-search').onkeydown = (e) => { if (e.key === 'Enter') onlineSearch(); };
+  document.querySelectorAll('#on-tabs .seg-btn').forEach((b) => {
+    b.onclick = () => onSetView(b.dataset.src);
+  });
+  $('btn-on-back').onclick = () => onSetView('playlist');
+  $('btn-on-playall').onclick = () => playRows(onRows);
+  $('btn-on-dlall').onclick = () => downloadRows(onRows);
+  $('on-dl-enable').onchange = saveDlCfg;
+  $('on-dl-quality').onchange = saveDlCfg;
+  $('on-results').onclick = async (e) => {
+    const row = e.target.closest('.row');
+    if (!row) return;
+    if (row.dataset.pid) { openPlaylist(row.dataset.pid, row.dataset.pname); return; }
+    if (!row.dataset.nid) return;
+    if (e.target.closest('.on-dl')) { downloadRows([rowItem(row)]); return; }
+    playRows([rowItem(row)]);
+  };
+  $('btn-on-logout').onclick = async () => {
+    try { await api('/api/online/logout', {}); } catch (e) { return; }
+    $('on-results').innerHTML = '<div class="empty">输入关键词搜索在线曲库</div>';
+    $('on-qr-hint').textContent = '';
+    loadOnline();
+  };
+
+  // ---------- 设备选择（多设备） ----------
+  async function initDevPicker() {
+    let r;
+    try { r = await api('/api/mi/devices', {}); } catch (e) { return; }
+    const devs = (r && r.devices) || [];
+    if (devs.length < 2) return;          // 只有一台就不用选
+    const sel = document.getElementById('dev-pick');
+    if (!sel) return;
+    let cur = localStorage.getItem('wbDev') || '';
+    if (!cur || !devs.some(d => d.device_id === cur)) {
+      const d = devs.find(x => x.current) || devs[0];
+      cur = d ? d.device_id : '';
+      if (cur) localStorage.setItem('wbDev', cur);
+    }
+    sel.innerHTML = devs.map(d =>
+      '<option value="' + d.device_id + '"' +
+      (d.device_id === cur ? ' selected' : '') + '>' +
+      (d.name || d.device_id) + '</option>').join('');
+    sel.style.display = '';
+    sel.onchange = () => {
+      localStorage.setItem('wbDev', sel.value);
+      location.reload();                  // 切设备就重载，所有面板重新拉数据
+    };
+  }
+
+  // 自动跟随在线设备：某台被拔电后，继续把请求发过去只会「看着有状态、
+  // 操作全落空」。当前设备离线且还有别的在线，就切过去并整页重载。
+  // 当前设备在线时什么都不做，不覆盖用户手动选的那台。
+  let _following = false;
+  async function autoFollowOnline() {
+    if (_following) return;
+    _following = true;
+    try {
+      let d;
+      try { d = await api('/api/devices/online'); } catch (e) { return; }
+      const list = (d && d.devices) || [];
+      if (!list.length) return;
+      const cur = localStorage.getItem('wbDev') || '';
+      const me = list.find(x => x.device_id === cur);
+      if (me && me.online) return;
+      const online = list.filter(x => x.online);
+      if (!online.length) return;
+      const target = online[0];
+      if (!target.device_id || target.device_id === cur) return;
+      localStorage.setItem('wbDev', target.device_id);
+      if (typeof toast === 'function') {
+        toast('「' + (me ? me.name : '当前设备') + '」离线，已切到「' + target.name + '」');
+      }
+      setTimeout(() => location.reload(), 900);
+    } finally {
+      _following = false;
+    }
+  }
+
+  // ---------- 听歌统计 ----------
+  // 数据源 /api/stats?days=N：bridge 把 conf/playstats.jsonl 里每次起播的事件
+  // 聚合成趋势 / 时段 / Top 榜，这里只负责画，不做推算。
+  const ST = { days: 7, busy: false };
+
+  function stDur(sec) {
+    const s = Math.max(0, Math.round(sec || 0));
+    if (s < 60) return s + ' 秒';
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (h >= 24) return Math.floor(h / 24) + ' 天 ' + (h % 24) + ' 小时';
+    if (h) return h + ' 小时 ' + (m ? m + ' 分' : '');
+    return m + ' 分';
+  }
+
+  function stBars(daily) {
+    if (!daily || !daily.length) return '<div class="st-empty">还没有记录</div>';
+    const max = Math.max(1, ...daily.map((d) => d.plays || 0));
+    const num = daily.length <= 32;          // 90 天时数字会挤，只留柱子
+    return daily.map((d) => {
+      const p = d.plays || 0;
+      const h = p ? Math.max(4, Math.round((p / max) * 100)) : 2;
+      const tip = d.d + '：' + p + ' 次 · ' + stDur(d.secs);
+      return '<i class="' + (p ? '' : 'zero') + '" style="height:' + h + '%" title="' + tip + '">' +
+        (num && p ? '<b>' + p + '</b>' : '') + '</i>';
+    }).join('');
+  }
+
+  function stRank(list, mode) {
+    if (!list || !list.length) return '<div class="st-empty">这段时间还没有记录</div>';
+    const max = Math.max(1, ...list.map((x) => x.plays || 0));
+    return list.map((x, i) => {
+      const sub = mode === 'artist' ? ((x.tracks || 0) + ' 首') : stDur(x.secs);
+      return '<div class="st-rank">' +
+        '<span class="st-no' + (i < 3 ? ' top' : '') + '">' + (i + 1) + '</span>' +
+        '<span class="st-name">' + esc(x.name) +
+        (x.artist ? '<em>' + esc(x.artist) + '</em>' : '') + '</span>' +
+        '<span class="st-bar"><i style="width:' + Math.round((x.plays / max) * 100) + '%"></i></span>' +
+        '<span class="st-num">' + x.plays + '<em>' + sub + '</em></span></div>';
+    }).join('');
+  }
+
+  function paintStats(d) {
+    const put = (id, txt) => { const el = $(id); if (el) el.textContent = txt; };
+    const html = (id, s) => { const el = $(id); if (el) el.innerHTML = s; };
+    const t = d.total || {};
+    const td = d.today || {};
+    const range = d.days ? '最近 ' + d.days + ' 天' : '全部记录';
+
+    put('st-today', String(td.plays || 0));
+    put('st-today-sub', td.plays ? '平均每次 ' + stDur((td.secs || 0) / td.plays) : '今天还没听');
+    put('st-today-dur', stDur(td.secs));
+    put('st-secs', stDur(t.secs));
+    put('st-range-label', range);
+    put('st-tracks', String(t.tracks || 0));
+    put('st-artists', (t.artists || 0) + ' 位歌手 · 共 ' + (t.plays || 0) + ' 次');
+    put('st-trend-sub', range);
+
+    const daily = d.daily || [];
+    html('st-chart', stBars(daily));
+    if (daily.length) {
+      const label = (i) => esc(((daily[i] || {}).label) || '');
+      html('st-axis', '<span>' + label(0) + '</span><span>' +
+        label(Math.floor(daily.length / 2)) + '</span><span>' +
+        label(daily.length - 1) + '</span>');
+    }
+
+    const hours = d.hours || [];
+    const hmax = Math.max(1, ...hours);
+    html('st-hours', hours.map((n, i) => {
+      const h = n ? Math.max(4, Math.round((n / hmax) * 100)) : 2;
+      return '<i class="' + (n ? '' : 'zero') + '" style="height:' + h + '%" title="' +
+        i + ' 点：' + n + ' 次"></i>';
+    }).join(''));
+    html('st-haxis', '<span>0 点</span><span>6</span><span>12</span><span>18</span><span>23 点</span>');
+
+    html('st-top-tracks', stRank(d.top_tracks, 'track'));
+    html('st-top-artists', stRank(d.top_artists, 'artist'));
+
+    const why = d.why || [];
+    if (why.length) {
+      const wmax = Math.max(1, ...why.map((x) => x.plays || 0));
+      html('st-why', why.map((x) => '<div class="st-rank plain">' +
+        '<span class="st-name">' + esc(x.k) + '</span>' +
+        '<span class="st-bar"><i style="width:' + Math.round((x.plays / wmax) * 100) + '%"></i></span>' +
+        '<span class="st-num">' + x.plays + '</span></div>').join('') +
+        '<div class="st-foot">在线 ' + ((d.platform || {}).online || 0) +
+        ' 次 · 本地 ' + ((d.platform || {}).local || 0) + ' 次</div>');
+    } else {
+      html('st-why', '<div class="st-empty">还没有记录</div>');
+    }
+
+    const recent = d.recent || [];
+    html('st-recent', recent.length ? recent.map((x) => '<div class="st-recent">' +
+      '<span class="st-rt">' + fmtTime(x.ts) + '</span>' +
+      '<span class="st-rn">' + esc(x.name) + (x.artist ? '<em>' + esc(x.artist) + '</em>' : '') + '</span>' +
+      '<span class="st-rd">' + stDur(x.heard) + '</span></div>').join('')
+      : '<div class="st-empty">还没有记录</div>');
+  }
+
+  async function loadStats() {
+    if (ST.busy) return;
+    ST.busy = true;
+    try {
+      const d = await api('/api/stats?days=' + ST.days);
+      if (!d || d.ok === false) throw new Error((d && d.error) || '接口没有响应');
+      paintStats(d);
+    } catch (e) {
+      const box = $('st-chart');
+      if (box) box.innerHTML = '<div class="st-empty">读不到统计：' + esc(e.message) + '</div>';
+    } finally {
+      ST.busy = false;
+    }
+  }
+
+  $('st-range').onclick = (e) => {
+    const b = e.target.closest('button[data-d]');
+    if (!b) return;
+    Array.from($('st-range').children).forEach((x) => x.classList.toggle('on', x === b));
+    ST.days = Number(b.dataset.d);
+    loadStats();
+  };
+
   // ---------- 启动 ----------
+  initDevPicker();
+  autoFollowOnline();
+  setInterval(autoFollowOnline, 20000);
   refreshState();
   loadArtists();
   loadMi();
@@ -1116,6 +1856,8 @@
   loadOpenclaw();
   loadBackendModels();
   loadShortcuts();
+  loadOnline();
+  loadStats();
   setInterval(refreshState, 2500);
   setInterval(loadArtists, 60000);
 })();

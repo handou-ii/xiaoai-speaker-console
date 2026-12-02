@@ -133,6 +133,32 @@ for p in dirs + extra:
 PYEOF
 }
 
+# 在线下载的落盘目录（这一个目录要可写，其余卷保持只读）：
+#   优先取 config.online.download.dir，缺省用第一个曲库根下的「网易云下载」。
+#   必须放在曲库根里面 —— 外面的目录扫不进索引，下了也搜不到。
+dl_dir() {
+    "${PY}" - "${BRIDGE_DATA}/config.json" 2>/dev/null <<'PYEOF'
+import json, os, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = json.load(f)
+except Exception:
+    cfg = {}
+
+dl = ((cfg.get("online") or {}).get("download") or {})
+d = str(dl.get("dir") or "").strip()
+if not d:
+    roots = ((cfg.get("music") or {}).get("roots") or [])
+    for r in roots:
+        r = str(r).strip().rstrip("/")
+        if r.startswith("/") and os.path.isdir(r):
+            d = os.path.join(r, "网易云下载")
+            break
+print(d)
+PYEOF
+}
+
 # OpenClaw 网关只听 127.0.0.1，容器里够不到；在 docker 网桥网关上开一个转发
 forward_up() {
     [ -n "${DOCKER}" ] || return 0
@@ -213,6 +239,20 @@ EOF
         for root in /vol1 /vol2 /vol3 /vol4 /vol01 /vol02; do
             [ -d "${root}" ] && args+=(-v "${root}:${root}:ro")
         done
+    fi
+
+    # 下载目录：只给这一个目录可写，别的卷仍然是只读。
+    # 必须排在只读根之后 —— 同路径前缀时后挂的覆盖先挂的，否则还是 EROFS。
+    local dl parent
+    dl="$(dl_dir)"
+    if [ -n "${dl}" ]; then
+        mkdir -p "${dl}" 2>/dev/null
+        if [ -d "${dl}" ]; then
+            # 属主跟父目录一致，飞牛文件管理器里才改得动、删得掉
+            parent="$(dirname "${dl}")"
+            [ -d "${parent}" ] && chown --reference="${parent}" "${dl}" 2>/dev/null
+            args+=(-v "${dl}:${dl}" -e "XIAOAI_DL_DIR=${dl}")
+        fi
     fi
 
     # OpenClaw 侧挂载，未装 OpenClaw 时跳过
@@ -333,6 +373,30 @@ stop_process() {
 
 case $1 in
 start)
+    # 每次启动刷一次用户配置快照：config.json 与固定指令都是通过界面改的，
+    # 只有在起服务这一刻拷，才拿到用户最后编辑过的那份。装/升级回调里那份
+    # 是「装之前」的状态，两份互为兜底（详见 install_callback 的 keep_put）。
+    keep_cfg() {
+        _keep="${BRIDGE_DATA}/.keep"
+        mkdir -p "${_keep}" 2>/dev/null
+        _ts="$(date '+%Y%m%d-%H%M%S')"
+        for _p in config.json conf/commands.json; do
+            _src="${BRIDGE_DATA}/${_p}"
+            [ -s "${_src}" ] || continue
+            _b="$(basename "${_p}")"
+            # 内容没变就不重复攒文件，.last 始终对齐最新
+            if [ -s "${_keep}/${_b}.last" ] && cmp -s "${_src}" "${_keep}/${_b}.last"; then
+                continue
+            fi
+            cp -f "${_src}" "${_keep}/${_b}.${_ts}" 2>/dev/null
+            cp -f "${_src}" "${_keep}/${_b}.last" 2>/dev/null
+            ls -1t "${_keep}/${_b}."2* 2>/dev/null | tail -n +6 | while read -r _old; do
+                rm -f "${_old}" 2>/dev/null
+            done
+            log_msg "已备份用户配置 ${_p}"
+        done
+    }
+    keep_cfg
     start_process
     ;;
 stop)

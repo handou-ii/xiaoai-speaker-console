@@ -24,13 +24,15 @@ OC_CONFIG = os.environ.get("OC_CONFIG", "/oc/openclaw.json")
 
 # 口播压缩的指令。要点逐条写死，别指望模型自己领会：
 # 保留问句（否则用户没法回答）、不加新内容、只输出这一句。
+# 另外把「用户说的话」一起喂进去：只给回答的话，它不知道用户要的是三条新闻
+# 还是一个结论，按「只留结论」的规则会把用户点名要的东西一起删掉
+# （2026-11-14 实测：要「几条国际新闻」，358 字压成 54 字只剩一条）。
 SHRINK_PROMPT = (
-    "把用户发来的这段回答改写成一句能直接念出来的口播，"
-    "字数上限 %d 个汉字，这是硬性要求。"
-    "写完后自己数一遍，超了就删掉次要细节，只保留结论和需要用户回答的问题。"
-    "其他要求：先给结论；口语化；不要 markdown、列表、代码、链接、表情符号；"
-    "原文中需要用户决定的问题必须保留；不要添加原文没有的信息；"
-    "只输出改写后的这一句，不要解释、不要前缀、不要引号。"
+    "你在用语音和用户对话，用户看不到任何文字，只能听。"
+    "下面是用户刚才说的话，以及助手的完整文字回答。请把回答改写成适合直接念出来的口语内容："
+    "用户听完应该刚好够用——既不会觉得没说到，也不会觉得啰嗦。"
+    "语音不能快进，所以整段控制在 %d 字以内（正常语速约 %d 秒）。"
+    "不要 markdown、列表符号、代码、链接、表情；不要添加原文没有的信息；只输出这段口语内容。"
 )
 
 
@@ -142,7 +144,7 @@ class Agent:
         _t = c.get("timeout", 0)
         self.timeout = None if _t in (0, "0", None) else float(_t)
         self.system_prefix = c.get("system_prefix") or ""
-        self.enabled = bool(self.base) and c.get("enabled", True) is not False
+        self.enabled = bool(self.base) and c.get("enabled", False) is not False
         return self
 
     @property
@@ -160,7 +162,9 @@ class Agent:
             "timeout": self.timeout,
             "has_token": bool(self.token),
             "token_auto": getattr(self, "token_auto", False),
-            "online": self.online,
+            # 停用时不探活，缓存的 online 可能还停在 True；
+            # 直接报出去会让接口自相矛盾（enabled=false + online=true）。
+            "online": (self.online if getattr(self, "enabled", False) else False),
             "last_error": self.last_error,
             "last_ms": self.last_ms,
             "last_at": int(self.last_at) if self.last_at else 0,
@@ -169,6 +173,12 @@ class Agent:
     # ---------- 探测 ----------
     async def probe(self, force=False, ttl=30.0):
         """网关是否可达。结果缓存 30 秒，免得 WebUI 轮询把网关敲出火星。"""
+        if not getattr(self, "enabled", False):
+            # 控制台里关掉时不探活：一个请求都不发，页面只显示「已停用」。
+            # 不置 last_error 的话会残留上一次的「不可达」，看着像故障。
+            self.online = False
+            self.last_error = "已在控制台停用"
+            return False
         now = time.time()
         if not force and self.online is not None and now - self._last_probe < ttl:
             return self.online
@@ -192,6 +202,9 @@ class Agent:
     # ---------- 对话 ----------
     async def chat(self, text, timeout=None):
         """把一句话交给 agent，返回纯文本。失败返回可播报的兜底话术。"""
+        if not getattr(self, "enabled", False):
+            # 总开关关着还发请求等于白等超时：直接给一句可播的提示。
+            return "OpenClaw 已在控制台停用"
         if not self.configured:
             log.warning("未配置 openclaw.base_url，返回回声（用于自测链路）")
             self.online = False
@@ -324,10 +337,12 @@ class Agent:
         cands = self._candidates()
         return cands[0] if cands else None
 
-    async def shrink(self, text, max_chars=60, timeout=8.0):
+    async def shrink(self, text, max_chars=60, timeout=8.0, query=""):
         """把一段回答压成能念的一句。失败返回空串，调用方按原文播。
 
         依次试候选模型：首选 429 / 超时就换下一个，总时长不超过 timeout。
+        query 是用户这一轮的原话：有了它，压缩才知道用户要的是三条新闻还是
+        一个结论，不会把用户点名要的东西当"次要细节"删掉。
         """
         text = (text or "").strip()
         if not text:
@@ -337,19 +352,19 @@ class Agent:
             log.debug("没有可直连的模型入口，跳过口播压缩")
             return ""
         per = max(3.0, timeout / 2)
-        # 容差 1.6 倍：实测模型对「60字」能压到 82 字左右，再压一次只少 40 字
-        # 却要多花 2.5 秒，不划算——播报省下的时间远比这多
-        limit = int(max_chars * 1.6)
+        # 只留 1.2 倍余量：提示词给的是"字以内（约几秒）"，模型自己决定详略，
+        # 实测 7 条新闻会落在 130 字上下；超 20% 说明它在灌水，才值得再压一次。
+        limit = int(max_chars * 1.2)
         for base, key, model in cands:
             out = await self._shrink_once(base, key, model, text,
-                                          max_chars, per)
+                                          max_chars, per, query)
             if not out:
                 continue
             if len(out) > limit:
                 # 第一版还是太长：拿它自身再压一次，比原回答短就先用着
                 log.info("首版 %d 字超过 %d，再压一次", len(out), limit)
                 again = await self._shrink_once(base, key, model, out,
-                                                max_chars, per)
+                                                max_chars, per, query)
                 if again and len(again) < len(out):
                     out = again
             return self._with_question(text, out)
@@ -377,14 +392,26 @@ class Agent:
         log.info("压缩丢了问句，补回：%s", q[:30])
         return out.rstrip("。") + "。" + q
 
-    async def _shrink_once(self, base, key, model, text, max_chars, timeout):
+    async def _shrink_once(self, base, key, model, text, max_chars, timeout,
+                           query=""):
+        secs = max(5, int(max_chars) // 5)
+        msgs = [{"role": "system",
+                 "content": SHRINK_PROMPT % (int(max_chars), secs)}]
+        q = (query or "").strip()
+        if q:
+            # 摆成「你说过什么 → 我答了什么 → 现在压一下」的样子，
+            # 模型能按对话判断该留哪部分，不必再往提示词里堆规则
+            msgs += [
+                {"role": "user", "content": q[:300]},
+                {"role": "assistant", "content": text},
+                {"role": "user", "content": "把刚才那句回答压成一句口播。"},
+            ]
+        else:
+            msgs.append({"role": "user", "content": text})
         body = {
             "model": model or "gpt-4o-mini",
             "stream": False,
-            "messages": [
-                {"role": "system", "content": SHRINK_PROMPT % int(max_chars)},
-                {"role": "user", "content": text},
-            ],
+            "messages": msgs,
         }
         headers = {"Content-Type": "application/json"}
         if key:

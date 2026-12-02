@@ -1,0 +1,4 @@
+FROM xiaoai-bridge:arm64-161
+COPY main.py /app/main.py
+COPY bridge/ /app/bridge/
+COPY web/ /app/web/

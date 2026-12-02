@@ -114,6 +114,23 @@ class Config:
         return self.raw.get("mi", {})
 
     @property
+    def mijia(self):
+        return self.raw.get("mijia", {})
+
+    @property
+    def mijia_on(self):
+        """米家总开关，默认关。
+
+        关着的时候：不 import bridge.mijia、不建 Mijia 实例、mi_* 四条工具
+        不下发给模型、米家接口一律回「未启用」。老配置里没有这个键，
+        所以默认值必须取 False，否则升级后老用户会被默认打开。
+        """
+        v = self.raw.get("mijia", {})
+        if not isinstance(v, dict):
+            return False
+        return bool(v.get("enabled", False))
+
+    @property
     def device(self):
         return self.raw.get("device", {})
 

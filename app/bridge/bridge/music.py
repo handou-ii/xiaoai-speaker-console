@@ -336,6 +336,29 @@ class MusicLibrary:
         self._save_cache()
         return len(found)
 
+    def add_track(self, path):
+        """把刚下载好的单个文件并进索引，不触发整库重建。
+
+        为什么不能直接 scan(True)：机械盘上复用对不上时要重读全部标签，
+        实测 1855 首要 59.5 秒 —— 下载完卡在那儿一分钟不可接受。
+        这里只扫这个文件所在目录，命名与标签逻辑跟整库扫描完全同一套，
+        免得「下载的歌」和「正常扫到的歌」名字长得不一样。
+        """
+        path = os.path.abspath(path or "")
+        if not path or not os.path.isfile(path):
+            return None
+        if not path.lower().endswith(self.exts):
+            return None
+        seen = {(t.artist.lower(), t.name.lower()) for t in self.tracks}
+        found = self._collect(os.path.dirname(path), seen)
+        if not found:
+            return None          # 同歌手同曲名已存在，按去重规则不收
+        for t in found:
+            self.tracks.append(t)
+            self.by_id[t.tid] = t
+        self._save_cache()
+        return found[0]
+
     # ---------- 根目录管理 ----------
     def roots_info(self):
         """WebUI 展示用：每个根是否可见、里面有多少首歌"""

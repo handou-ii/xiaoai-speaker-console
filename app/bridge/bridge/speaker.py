@@ -5,6 +5,7 @@
 """
 import asyncio
 import base64
+import collections
 import hashlib
 import json
 import logging
@@ -14,6 +15,7 @@ import socket
 import time
 
 from .audio import duration_of, sniff_ext
+from . import transcode
 
 log = logging.getLogger("speaker")
 
@@ -25,6 +27,106 @@ SENT_END = re.compile(r"(?<=[。！？!?；;])")
 # 长度只需覆盖"状态确认 + 掐断指令往返"的抖动，留 6 秒足够，不影响响应速度
 # （念完就掐，不会等满静音）。
 PAD_TAIL = 6.0
+
+
+class LanBridge:
+    """局域网直连控音通道：米家云端发不出去的指令，改由设备自己来取
+
+    方向是「设备 → NAS」：设备上的 listen.sh 本来每隔约一秒就会向控制台取
+    一次状态，借这条现成连接反向下发指令，不需要 NAS 主动连设备（容器里没有
+    ssh 客户端），也不经过米家账号。刷机后设备本地 ubus 能直接播 NAS 的流，
+    所以只要指令送到了，播放就不受云端登录状态影响。
+
+    指令格式是一行纯文本 `编号|动作|参数`，设备端用 wget + cut 就能解析，
+    不用装 jq。动作只认 PLAY / PAUSE / VOL 三种，不做任意命令执行。
+    """
+
+    VERBS = ("PLAY", "PAUSE", "VOL")
+
+    def __init__(self):
+        self._q = collections.deque()
+        self._seq = 0
+        self._taken = collections.OrderedDict()   # 编号 -> 被取走的时间
+        self.last_poll = 0.0                      # 设备最近一次来取的时间
+        self.dev_status = None                    # 设备自报的播放状态（1 在响 / 0 停着）
+        self.dev_status_at = 0.0
+        # —— 给「链路」面板看的事实（2026-11-20 加）——
+        # 设备 IP 不是猜的：每次设备来取指令，HTTP 请求的 remote 就是它的真实地址。
+        self.last_remote = ""
+        # 最近发生的链路事件（谁在什么时候拉了音频、取走了哪条指令）。
+        # 设备拉流会连续发多个 range 请求，同一句话 3 秒内只记一次，避免刷屏。
+        self.events = collections.deque(maxlen=60)
+        self._last_note = ("", 0.0)
+
+    def note(self, text, direction="dev>nas", kind="audio"):
+        """记一条链路事件，同一内容 3 秒内去重（设备拉流会连发多个分段请求）"""
+        now = time.time()
+        if self._last_note[0] == text and now - self._last_note[1] < 3.0:
+            return
+        self._last_note = (text, now)
+        self.events.append({"t": now, "dir": direction, "kind": kind, "text": text})
+        while len(self.events) > 60:
+            self.events.popleft()
+
+    def recent(self, n=20):
+        return list(self.events)[-n:]
+
+    def alive(self, window=600.0):
+        """设备最近来取过指令，就认为这条通道通着
+
+        刚启动时 last_poll 是 0：这时不能当成可用，否则指令会被塞进队列等一个
+        永远不会来的取件人，反而把原本能走云端的路径拖慢 4 秒。
+        """
+        return self.last_poll > 0 and (time.time() - self.last_poll) < window
+
+    def take(self, status=None, remote=""):
+        """设备来取指令。返回 `编号|动作|参数`，没有待办就返回 none
+
+        status 是设备顺带上报的本地播放状态（1/0），云端查不到状态时靠它兜底。
+        remote 是这条 HTTP 请求的来源地址，也就是设备的真实 IP。
+        """
+        self.last_poll = time.time()
+        if remote:
+            self.last_remote = remote
+        if status in ("0", "1"):
+            self.dev_status = int(status)
+            self.dev_status_at = time.time()
+        if not self._q:
+            return "none"
+        cid, verb, arg = self._q.popleft()
+        self._taken[cid] = time.time()
+        while len(self._taken) > 32:
+            self._taken.popitem(last=False)
+        shown = arg
+        if verb == "PLAY" and "/" in arg:
+            shown = arg.rsplit("/", 1)[-1]
+        elif verb == "VOL":
+            shown = "音量 %s" % arg
+        self.note("下发 %s %s" % (verb, shown), "nas>dev", "cmd")
+        return "%d|%s|%s" % (cid, verb, arg)
+
+    async def send(self, verb, arg="", timeout=4.0):
+        """投一条指令并等设备取走；等不到（设备没在轮询）返回 False"""
+        if verb not in self.VERBS:
+            return False
+        self._seq += 1
+        cid = self._seq
+        self._q.append((cid, verb, str(arg or "")))
+        while len(self._q) > 8:          # 堆积说明设备掉线了，丢最老的
+            self._q.popleft()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cid in self._taken:
+                return True
+            await asyncio.sleep(0.1)
+        log.warning("局域网通道：%s 指令 %d 秒内没被设备取走", verb, timeout)
+        return False
+
+    def playing(self, fresh=20.0):
+        """设备自报的播放状态；太久没更新返回 None（宁可不知道，也别瞎猜）"""
+        if self.dev_status is None or time.time() - self.dev_status_at > fresh:
+            return None
+        return self.dev_status == 1
 
 
 def lan_ip():
@@ -135,7 +237,7 @@ class Speaker:
         except (TypeError, ValueError):
             self.shrink_over = 80
         try:
-            self.shrink_chars = int(cfg.speak.get("shrink_chars", 60))
+            self.shrink_chars = int(cfg.speak.get("shrink_chars", 130))
         except (TypeError, ValueError):
             self.shrink_chars = 60
         # 打断点与播报时长估算（毫秒），可在 config.timing 里按机型微调
@@ -153,24 +255,105 @@ class Speaker:
             log.info("未配置 speak.public_base，自动使用 %s", self.public_base)
         self._state_cache = None
         self._state_at = 0.0
+        # 播报窗口：say() 开口前置成「未来时刻」，念完清零并记下结束时刻。
+        # 兜底起播据此判断「现在还在念吗」，避免播报中途把歌推上去。
+        self.speaking_until = 0.0
+        self.last_speech_end = 0.0
         self.last_spoke_at = 0.0      # 最近一次真正播报的时间（防止重复念）
         self._audio_gen = 0           # 每次推新音频 +1，用来让连发 stop 及时收手
         self._hold_task = None        # 持续压制小爱原生回答的任务
         self._hold_stop = False       # 置真后压制循环立刻收手
+        # 置真时压制循环只空转不发指令：我们自己的播报正在念的时候用，
+        # 那段时间原生插不进来（同一路播放器），把 ubus 让给状态查询。
+        self._hold_mute = False
         self.silence_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                         "silence6.mp3")
         self._silence = None
+        # 局域网直连控制通道：云端指令发不出去时改由设备来取（见 LanBridge）
+        self.lan = LanBridge()
+        # 强制走局域网：米家账号失效又不想马上重新扫码时，配置里打开这个开关，
+        # 播放/暂停/音量就完全不经云端（语音播报仍要云端 ASR，这条不影响）
+        self.prefer_lan = bool((cfg.speak or {}).get("prefer_lan"))
+        # 云端连续失败计数：连续 3 次就当米家不可用，后续指令直接走局域网，
+        # 免得每一条指令都要先白等一轮云端超时
+        self._cloud_fail = 0
         os.makedirs(self.static_dir, exist_ok=True)
+
+    # ---------- 返回码校验 ----------
+    @staticmethod
+    def _ubus_ok(ret, action=""):
+        """ubus 返回是否真被设备接受
+
+        三层都可能拒绝，此前只把 code 打进日志、调用方一律当成功：
+          - 没返回：网络异常或超时，已被上层吞成 None
+          - 外层 code != 0：云端这一层就没受理
+          - data.code != 0：云端受理了、设备拒绝，是最容易被误判成"已执行"的一类
+        """
+        if not isinstance(ret, dict) or not ret:
+            if action:
+                log.warning("%s 无返回", action)
+            return False
+        if ret.get("code") != 0:
+            if action:
+                log.warning("%s 云端拒绝 code=%s message=%s",
+                            action, ret.get("code"), ret.get("message", ""))
+            return False
+        data = ret.get("data")
+        if isinstance(data, dict) and "code" in data:
+            try:
+                dcode = int(data.get("code"))
+            except (TypeError, ValueError):
+                dcode = 0
+            if dcode != 0:
+                if action:
+                    log.warning("%s 设备拒绝 data.code=%s data=%s", action, dcode, data)
+                return False
+        return True
 
     # ---------- 掐断 ----------
     async def stop(self):
+        # 云端连续失败过几次就别再加一轮超时等待了（米家登录失效时它每次
+        # 都是 5~10 秒才回），直接走局域网通道，否则停一下要等小半分钟
+        if (self.prefer_lan or self._cloud_dead()) and self.lan.alive():
+            if await self.lan.send("PAUSE", timeout=2.0):
+                log.info("已通过局域网直连停止播放")
+                return {"code": 0, "lan": True}
         try:
             ret = await self.auth.mina.player_stop(self.device_id)
             log.info("player_stop -> %s", (ret or {}).get("code"))
-            return ret
+            if self._ubus_ok(ret, "player_stop"):
+                self._cloud_ok()
+                return ret
+            self._cloud_fail += 1
         except Exception as e:
             log.warning("player_stop 失败: %s", e)
-            return None
+            self._cloud_fail += 1
+        if self.lan.alive() and await self.lan.send("PAUSE", timeout=2.0):
+            log.info("已通过局域网直连停止播放")
+            return {"code": 0, "lan": True}
+        return None
+
+    def _cloud_dead(self):
+        """连续 3 次云端指令没成功，就先当它不可用（登录失效/网络断）"""
+        return self._cloud_fail >= 3
+
+    def _cloud_ok(self):
+        self._cloud_fail = 0
+
+    async def stop_verified(self, tries=2, gap_ms=700):
+        """停止并回读校验：设备偶发收到 stop 却不执行，回读仍 playing 就补发一轮
+
+        只给用户主动暂停这类"慢一点没关系"的路径用。推流前的 stop 保持单发，
+        否则每次换歌都要多等一轮校验。
+        """
+        ret = await self.stop()
+        for _ in range(max(1, tries)):
+            await asyncio.sleep(gap_ms / 1000.0)
+            if await self.is_playing() is not True:
+                return ret
+        log.warning("stop 被设备忽略（回读仍在播放），补发一轮")
+        await self.stop_burst()
+        return ret
 
     def _ms(self, key, default_ms):
         """从 config.timing 读毫秒值，读不到/非法就用默认"""
@@ -226,7 +409,7 @@ class Speaker:
         await asyncio.gather(*(once(d, a) for d, a in plan))
 
     # ---------- 持续压制（按住小爱，直到轮到我们开口） ----------
-    def start_hold(self):
+    def start_hold(self, sparse_only=False):
         """拿到指令就按住小爱，别让它把原生回答念出来
 
         小米只开放事后的对话记录接口，拿不到「云端识别出唤醒词」那一刻；
@@ -240,10 +423,19 @@ class Speaker:
         这里改成持续按：每 hold_interval_ms 发一次 pause，一直发到自己开始
         推音频（_audio_gen 变化）或到 hold_max_ms 上限。
         """
-        if self._hold_task and not self._hold_task.done():
+        # 幂等：已有压制任务就沿用。但已经收手（_hold_stop=True）的旧任务
+        # 不能沿用 —— 它正在退出，沿用它等于这一轮完全没压（21:45 之后
+        # 几次点歌都没有「开始压制」日志，就是这个原因）。
+        if (self._hold_task and not self._hold_task.done()
+                and not self._hold_stop):
+            # 已有任务：稀疏的要就地升级成密集，不能新建（会双发 stop）。
+            # 这里只翻一个标志，压制循环下一拍自动改用它自己的间隔。
+            if not sparse_only:
+                self._hold_upgrade = True
             return self._hold_task
         self._hold_stop = False
-        self._hold_task = asyncio.create_task(self._hold_loop())
+        self._hold_upgrade = not sparse_only
+        self._hold_task = asyncio.create_task(self._hold_loop(sparse_only))
         return self._hold_task
 
     async def release_hold(self, timeout=2.0):
@@ -268,7 +460,7 @@ class Speaker:
             pass
         self._hold_task = None
 
-    async def _hold_loop(self):
+    async def _hold_loop(self, sparse_only=False):
         """密前疏后：小爱几乎都在前几秒开口，过了这段它已经念完了
 
         OpenClaw 一轮实测 30~40 秒，全程 0.4 秒一次的密度要发上百次请求，
@@ -278,18 +470,60 @@ class Speaker:
         """
         dense = self._ms("hold_interval_ms", 400)
         sparse = self._ms("hold_sparse_ms", 1500)
-        dense_sec = self._ms("hold_dense_ms", 5000)
+        # sparse_only：唤醒后的兜底压制，一开始就用稀疏间隔（1.5 秒一次），
+        # 不占请求量，也不会频繁打断设备。
+        dense_sec = 0.0 if sparse_only else self._ms("hold_dense_ms", 5000)
         max_sec = self._ms("hold_max_ms", 45000)
+        # 会话模式下压制要**跨轮连续**（见 main._wake_and_hold）：45 秒的上限会在
+        # 一轮对话的中途撒手，把「小爱开口的窗口」又还回去。按会话空闲上限 +15 秒
+        # 放宽，会话退出后自然落到上限结束，不会一直按着。
+        sess_cfg = (self.cfg.get("session") or {}) if self.cfg else {}
+        if sess_cfg.get("enabled", True):
+            try:
+                max_sec = max(max_sec, float(sess_cfg.get("idle_sec") or 90) + 15.0)
+            except (TypeError, ValueError):
+                pass
         gen = self._audio_gen
+        _gen_at = None          # 自己开始推流的时刻，用来多压 1.5 秒
         t0 = time.time()
         pending, sent = set(), 0
-        log.info("开始压制小爱原生回答（%.1fs 内每 %.2fs，其后每 %.2fs，上限 %.0fs）",
-                 dense_sec, dense, sparse, max_sec)
+        # 压制指令：pause 只是暂停，设备可以自己接着往下播；stop 会终止这次播放，
+        # 它在暂停空隙里「续上」的可能就没了。默认仍是 pause（与历史行为一致），
+        # 需要更强的手段时把 timing.hold_cmd 改成 stop。
+        cmd = str(self.timing.get("hold_cmd") or "pause").strip().lower()
+        if cmd not in ("pause", "stop"):
+            cmd = "pause"
+        log.info("开始压制小爱原生回答（%s，%.1fs 内每 %.2fs，其后每 %.2fs，上限 %.0fs）",
+                 cmd, dense_sec, dense, sparse, max_sec)
 
         async def fire():
             nonlocal sent
+            # 单次给 1 秒上限：卡住的请求会拖慢收手，而收手慢就会掐到自己的播报
+            if cmd == "stop":
+                # 通道名按设备固件不同。LX01 实测只有 media='music' 能真正停
+                # （stop 后 is_playing 立刻 False）；'tts' 和 miservice 默认的
+                # 'app_ios' 都是「返回 code 0、设备照播」——之前怎么压都压不住，
+                # 就是停错了通道（2026-11-21 22:09 逐通道实测）。
+                for _media in ("music", "tts"):
+                    try:
+                        ret = await asyncio.wait_for(
+                            self.auth.mina.ubus_request(
+                                self.device_id, "player_play_operation", "mediaplayer",
+                                {"action": "stop", "media": _media}), timeout=1.2)
+                        if self._ubus_ok(ret, None):
+                            sent += 1
+                            return
+                    except Exception as e:
+                        log.debug("压制 stop(%s) 失败：%s", _media, e)
+                try:
+                    ret = await asyncio.wait_for(
+                        self.auth.mina.player_stop(self.device_id), timeout=1.2)
+                    if self._ubus_ok(ret, None):
+                        sent += 1
+                        return
+                except Exception as e:
+                    log.debug("压制 stop 失败，退回 pause：%s", e)
             try:
-                # 单次给 1 秒上限：卡住的请求会拖慢收手，而收手慢就会掐到自己的播报
                 await asyncio.wait_for(
                     self.auth.mina.player_pause(self.device_id), timeout=1.0)
                 sent += 1
@@ -297,26 +531,48 @@ class Speaker:
                 log.debug("压制 pause 失败：%s", e)
 
         try:
-            while not (self._hold_stop or self._audio_gen != gen):
+            # 保底先打一发。拿到指令时小爱可能已经在念了；而点歌场景下
+            # 推流会让 _audio_gen 立刻变化，循环一进就退出 —— 实测就是
+            # 「0.0s 内落地 0 次 stop」（2026-11-21 21:36/21:41/21:45），
+            # 原生回答一句没被掐。会话场景不推流，所以那里是正常的。
+            if not self._hold_mute:
+                _first = asyncio.create_task(fire())
+                pending.add(_first)
+                _first.add_done_callback(pending.discard)
+            while not self._hold_stop:
                 elapsed = time.time() - t0
                 if elapsed >= max_sec:
                     log.info("压制到上限 %.0fs 退出（还没轮到我们播报）", max_sec)
                     break
-                interval = dense if elapsed < dense_sec else sparse
-                task = asyncio.create_task(fire())
-                pending.add(task)
-                task.add_done_callback(pending.discard)
+                # 自己的播报正在响：不发 stop（会掐自己），但**不能退出任务**。
+                # 原来这里直接 break，我们那句「你好，大聪明来了」念完的瞬间压制
+                # 就没了，原生 23 字的回答立刻钻进来（19:52 实测 len=8 之后紧跟
+                # len=23）。改成原地等一下继续守，播报结束自动恢复发 stop。
+                if self._hold_mute:
+                    await asyncio.sleep(0.2)
+                    continue
+                # 拿到记录时原生回答往往还没开口，提前发的 stop 会打空；
+                # 等它真的开始念时压制已经收手了（22:15 实测「完整念了
+                # 开通会员听全曲」）。所以 8 秒内不管推没推流都持续压，
+                # 盖住「云端下发 → 开口」这段不确定的窗口。
+                if elapsed >= 8.0 and self._audio_gen != gen:
+                    break
+                # 收到识别后把稀疏兜底升级成密集：小爱这时候才真的要开口。
+                interval = (dense if (elapsed < dense_sec or getattr(self, "_hold_upgrade", False)) else sparse)
+                if not self._hold_mute:
+                    task = asyncio.create_task(fire())
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
                 # 细粒度等待：外部要求收手时最多 50ms 就能反应，不用等满一个间隔
                 waited = 0.0
-                while (waited < interval and not self._hold_stop
-                       and self._audio_gen == gen):
+                while waited < interval and not self._hold_stop:
                     await asyncio.sleep(0.05)
                     waited += 0.05
         finally:
             # 等在飞的请求落地，否则它们会停掉我们随后推出的播报
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            log.info("压制结束：%.1fs 内落地 %d 次 pause", time.time() - t0, sent)
+            log.info("压制结束：%.1fs 内落地 %d 次 %s", time.time() - t0, sent, cmd)
 
     async def _play_action(self, action):
         try:
@@ -324,13 +580,17 @@ class Speaker:
                 self.device_id, "player_play_operation", "mediaplayer",
                 {"action": action, "media": "app_ios"})
             log.info("player_%s -> %s", action, (ret or {}).get("code"))
-            return ret
+            return ret if self._ubus_ok(ret, "player_" + action) else None
         except Exception as e:
             log.warning("player_%s 失败: %s", action, e)
             return None
 
     async def is_playing(self):
-        """是否正在播放。注意 status 藏在 data.info 这个 JSON 字符串里，不是 data 直接给"""
+        """是否正在播放。注意 status 藏在 data.info 这个 JSON 字符串里，不是 data 直接给
+
+        云端查不到（登录失效、网络断）时，改用设备轮询时顺带上报的本地状态：
+        设备自己读的是本地 ubus，比云端更准，只是新鲜度差一点（约 1 秒）。
+        """
         try:
             resp = await self.auth.mina.player_get_status(self.device_id)
             data = (resp or {}).get("data") or {}
@@ -341,10 +601,12 @@ class Speaker:
                 except Exception:
                     info = {}
             status = (info or {}).get("status", data.get("status", -1))
-            return status == 1
+            if status in (0, 1, 2):
+                return status == 1
+            return self.lan.playing()
         except Exception as e:
             log.debug("player_get_status 失败：%s", e)
-            return None
+            return self.lan.playing()
 
     # ---------- 音量 / 状态 ----------
     async def get_state(self, ttl=3.0):
@@ -352,7 +614,8 @@ class Speaker:
         now = time.time()
         if self._state_cache and now - self._state_at < ttl:
             return self._state_cache
-        state = {"online": False, "status": -1, "volume": None, "loop": None}
+        state = {"online": False, "status": -1, "volume": None, "loop": None,
+                 "position": None, "duration": None}
         try:
             resp = await self.auth.mina.player_get_status(self.device_id)
             data = (resp or {}).get("data") or {}
@@ -364,29 +627,54 @@ class Speaker:
                     info = {}
             info = info or {}
             status = info.get("status", data.get("status", -1))
+            detail = info.get("play_song_detail") or {}
             state = {
                 "online": bool((resp or {}).get("code") == 0) and status >= 0,
                 "status": status,
                 "volume": info.get("volume"),
                 "loop": info.get("loop_type"),
+                # 毫秒；断点续播要的就是这两个
+                "position": detail.get("position"),
+                "duration": detail.get("duration"),
             }
         except Exception as e:
             log.debug("get_state 失败：%s", e)
+        # 云端查不到时用设备自报的状态兜底：米家登录失效后界面照样显示
+        # 「在线/在播」，不然所有按钮都会因为"设备离线"变灰
+        if not state.get("online"):
+            dev = self.lan.playing()
+            if dev is not None:
+                state["online"] = True
+                state["status"] = 1 if dev else 0
         self._state_cache = state
         self._state_at = now
         return state
 
     async def set_volume(self, volume):
         volume = max(0, min(100, int(volume)))
+        if (self.prefer_lan or self._cloud_dead()) and self.lan.alive():
+            if await self.lan.send("VOL", volume, timeout=2.0):
+                log.info("局域网直连调音量 -> %s", volume)
+                self._state_cache = None
+                return {"ok": True, "volume": volume, "code": 0, "lan": True}
         try:
             ret = await self.auth.mina.player_set_volume(self.device_id, volume)
             log.info("player_set_volume %s -> %s", volume, (ret or {}).get("code"))
             self._state_cache = None                       # 让下次读走真值
-            return {"ok": True, "volume": volume,
-                    "code": (ret or {}).get("code")}
+            ok = self._ubus_ok(ret, "player_set_volume")
+            if ok:
+                self._cloud_ok()
+            else:
+                self._cloud_fail += 1
+            return {"ok": ok, "volume": volume, "code": (ret or {}).get("code")}
         except Exception as e:
             log.warning("set_volume 失败：%s", e)
-            return {"ok": False, "error": str(e)}
+            self._cloud_fail += 1
+        if self.lan.alive() and await self.lan.send("VOL", volume, timeout=2.0):
+            log.info("局域网直连调音量 -> %s（云端不可用）", volume)
+            self._state_cache = None
+            return {"ok": True, "volume": volume, "code": 0, "lan": True}
+        return {"ok": False, "error": "音量没调上"}
 
     # ---------- 播报音量 ----------
     def resolve_voice(self):
@@ -437,40 +725,98 @@ class Speaker:
         log.info("播报音量：已还原 %s", prev)
 
     # ---------- 播报 ----------
-    async def say(self, text, interrupt=True):
+    async def say(self, text, interrupt=True, query=""):
+        """播报一句，并在整个过程中挂上「播报窗口」
+
+        speaking_until 是给兜底起播看的：只要还在念，就不许把歌推上去
+        （2026-11-29 17:13 实测：回答 5.8 秒，兜底 4 秒就到点，歌在播报
+        中途起播，说完时已经放到第几秒）。窗口按整段播报计，念完清零，
+        并把结束时刻记进 last_speech_end 供调用方算等待。
+        """
+        text = (text or "").strip()
+        if not text:
+            return
+        self.speaking_until = time.time() + 300      # 硬上限，异常也能收回
+        try:
+            return await self._say_inner(text, interrupt=interrupt, query=query)
+        finally:
+            self.speaking_until = 0.0
+            self.last_speech_end = time.time()
+
+    async def _say_inner(self, text, interrupt=True, query=""):
         """分段合成 + 顺序播放。默认 edge-tts，音色稳定。"""
         text = (text or "").strip()
         if not text:
             return
         # 长回答先压成一句口播。放在 release_hold 之前：
         # 压缩这几秒压制还在跑，小爱仍被按住，顺便补上原先的收手空窗。
+        # 只有真的超过口播预算才压：预算本身就是"听说完刚好够用"的长度，
+        # 短于它的回答压了只会更差，还白花两秒。
         if self.shrinker is not None and self.shrink_over > 0 \
-                and len(text) > self.shrink_over:
+                and len(text) > max(self.shrink_over, self.shrink_chars):
             raw_len = len(text)
             try:
-                brief = await self.shrinker(text, self.shrink_chars)
+                brief = await self.shrinker(text, self.shrink_chars,
+                                            query=query)
             except Exception as e:
                 log.warning("口播压缩失败，按原文播：%s", e)
                 brief = ""
             if brief and len(brief) < raw_len:
                 log.info("口播压缩 %d 字 → %d 字", raw_len, len(brief))
                 text = brief
-        # 先收手：压制还在跑的话，这一句刚出口就会被自己发的 pause 掐掉。
-        # 原生 TTS 不走 play_url，所以这一步必须放在这里，不能只放 play_url。
-        await self.release_hold()
-        # 现读配置：换 TTS 通道不用重启容器，方便两个通道来回对比
+        # ★ 这里原本是 `await self.release_hold()`，等于「开始压制」和「解除压制」
+        # 在同一条指令里首尾相接：压制刚起就被自己放掉，edge-tts 合成那一两秒
+        # 完全没人按，小爱正好把对这句话的原生回答念出来，两句话叠着响
+        # （2026-11-15 20:35 用户实测：「说了进入对话，小爱也会生成原生回答播报」）。
+        # 现在只在真正要用设备 TTS 时才放手；edge 路径由 play_url 内部 release，
+        # 压制一直持续到我们自己的音频推上去那一刻，中间不再留窗口。
         mode = str(self.cfg.speak.get("tts_mode") or "edge")
+        # 云端已经判定不可用（连续失败）或强制局域网时，别再等小米 TTS 超时：
+        # 直接用 edge-tts 合成、再由局域网通道推给设备，一句话不用等十几秒
+        if mode == "xiaomi" and (self.prefer_lan or self._cloud_dead()):
+            log.info("云端不可用，播报改用 edge-tts（局域网通道推流）")
+            mode = "edge"
+        if mode == "xiaomi":
+            await self.release_hold()
+        # 现读配置：换 TTS 通道不用重启容器，方便两个通道来回对比
         if mode == "xiaomi":
             # 原生 TTS 由设备自己合成，音量就是设备当前音量，中间没有推流音频，
             # 所以不需要播报时临时抬音量——抬了反而多出一次 15→28→15 的起伏。
             try:
                 ret = await self.auth.mina.text_to_speech(self.device_id, text)
-                log.info("小米 TTS ok len=%d", len(text))
-                # ★ 必须等它念完再返回：调用方紧接着就要放歌（stop + play_url），
-                # 早一步就会把小爱正在念的这句话掐断（2026-11-08 实测）。
-                await self._wait_native_done(text)
-                return ret
+                verdict = self._tts_verdict(ret)
+                if verdict is None:
+                    # 3012 是设备回执超时，实际往往已经开口。判成失败去补 edge-tts
+                    # 会把同一句念两遍，所以按"已播"处理、只等它念完。
+                    log.warning("小米 TTS 送达未确认（3012），按已播处理，不补发")
+                    await self._wait_native_done(text)
+                    return ret
+                if not verdict:
+                    log.warning("小米 TTS 被拒绝: %s，改用 edge-tts", ret)
+                else:
+                    log.info("小米 TTS ok len=%d", len(text))
+                    # ★ 必须等它念完再返回：调用方紧接着就要放歌（stop + play_url），
+                    # 早一步就会把小爱正在念的这句话掐断（2026-11-08 实测）。
+                    await self._wait_native_done(text)
+                    return ret
             except Exception as e:
+                # 3012 = 设备回执超时（"远程控制超时"）。命令其实已经送达，设备往往
+                # 正在念，只是没在超时内回执。此时**绝不能**降级 edge-tts：
+                #   1) 会把同一句念两遍；
+                #   2) edge 每段尾部垫 PAD_TAIL=6 秒静音，一段 5 字的音频也有 7.8 秒，
+                #      两段就是 14 秒，麦克风被白关十几秒（2026-11-20 21:54 实测：
+                #      20 字的回答 say_ms=13965，就是这条路径）。
+                # 这个错误是以异常形式抛上来的，payload 里 code=101、真正的 3012
+                # 藏在 data.device_data 这个 JSON 字符串里，_tts_verdict 看不到，
+                # 所以只能在这里按文本识别。
+                msg = str(e)
+                if "3012" in msg or "远程控制超时" in msg:
+                    log.warning("小米 TTS 回执超时（3012），按已送达处理，不补 edge-tts")
+                    try:
+                        await self._wait_native_done(text)
+                    except Exception:
+                        pass
+                    return None
                 log.warning("小米 TTS 失败(%s)，改用 edge-tts", e)
 
         segs = split_text(text, self.max_seg, self.max_total)
@@ -489,6 +835,7 @@ class Speaker:
 
         if not any(paths):
             log.warning("所有段合成失败，改用小米原生 TTS 兜底")
+            await self.release_hold()
             try:
                 return await self.auth.mina.text_to_speech(self.device_id, text)
             except Exception as e:
@@ -541,6 +888,26 @@ class Speaker:
         if remain > 0:
             await asyncio.sleep(remain)
 
+    @staticmethod
+    def _tts_verdict(ret):
+        """TTS 送达判定：True 已受理 / False 被拒 / None 未确认
+
+        None 专给 3012（设备回执超时）：这种情形实际往往已经念了，
+        当失败去补发 edge-tts 就会念两遍，所以单列一态。
+        """
+        if not isinstance(ret, dict) or not ret:
+            return False
+        data = ret.get("data") if isinstance(ret.get("data"), dict) else {}
+        try:
+            dcode = int(data.get("code")) if "code" in data else 0
+        except (TypeError, ValueError):
+            dcode = 0
+        if dcode == 3012:
+            return None
+        if ret.get("code") not in (0, 101):
+            return False
+        return dcode == 0
+
     async def _wait_native_done(self, text):
         """等原生播报念完再返回
 
@@ -557,20 +924,39 @@ class Speaker:
         t0 = time.time()
         deadline = t0 + est + self._ms("speech_margin_ms", 2500)
         started = False
-        while time.time() < deadline:
-            playing = await self.is_playing()
-            if playing is True:
-                started = True
-            elif playing is False and started:
-                log.info("原生播报念完（%.1fs）", time.time() - t0)
-                return
-            if not started and time.time() - t0 > self._ms("start_wait_ms", 2000):
-                break                      # 一直没进入播放态，不再空等
-            await asyncio.sleep(self._ms("poll_ms", 200))
-        remain = est - (time.time() - t0)
-        if remain > 0:
-            await asyncio.sleep(remain)
-        log.info("原生播报按字数估算结束（%.1fs，未取到结束状态）", time.time() - t0)
+        muted = False
+        try:
+            while time.time() < deadline:
+                # 单次查询给 1.2 秒上限：这条走米家云，设备忙时会拖到好几秒，
+                # 一旦卡住整个循环就停在那里，最后只能按字数估算 —— 实测同一条
+                # 22 字回复，能查到状态 5.6 秒，卡住时 9.5 秒（2026-11-20 22:37）。
+                try:
+                    playing = await asyncio.wait_for(self.is_playing(), timeout=1.2)
+                except asyncio.TimeoutError:
+                    playing = None
+                if playing is True:
+                    started = True
+                    if not muted:
+                        # 已经在念我们这句了：这期间原生插不进来（同一路播放器），
+                        # 把压制停掉，ubus 全留给状态查询。否则每 0.2 秒一次 stop
+                        # 会把状态查询挤掉，查不到就只能按字数估算 —— 实测同一条
+                        # 22 字回复，能查到状态时 5.6 秒，查不到时 9.5 秒
+                        # （2026-11-20 22:37 与 22:39 各一次）。
+                        self._hold_mute = True
+                        muted = True
+                elif playing is False and started:
+                    log.info("原生播报念完（%.1fs）", time.time() - t0)
+                    return
+                if not started and time.time() - t0 > self._ms("start_wait_ms", 2000):
+                    break                      # 一直没进入播放态，不再空等
+                await asyncio.sleep(self._ms("poll_ms", 200))
+            remain = est - (time.time() - t0)
+            if remain > 0:
+                await asyncio.sleep(remain)
+            log.info("原生播报按字数估算结束（%.1fs，未取到结束状态）", time.time() - t0)
+        finally:
+            if muted:
+                self._hold_mute = False
 
     def _pad_tail(self, path):
         """在合成结果后面接一段静音
@@ -677,31 +1063,67 @@ class Speaker:
         if interrupt:
             await self.stop()
             await asyncio.sleep(0.2)
+        # 云端已经连挂三次：别再等它超时，直接让设备自己来取地址
+        if (self.prefer_lan or self._cloud_dead()) and self.lan.alive():
+            if await self.lan.send("PLAY", url):
+                log.info("局域网直连推流 %s", url)
+                return {"code": 0, "lan": True}
         try:
             ret = await self.auth.mina.play_by_url(self.device_id, url)
             log.info("play_by_url %s -> %s", url, (ret or {}).get("code"))
-            return ret
+            if self._ubus_ok(ret, "play_by_url"):
+                self._cloud_ok()
+                return ret
+            self._cloud_fail += 1
         except Exception as e:
             log.warning("play_by_url 失败: %s", e)
-            return None
+            self._cloud_fail += 1
+        # 云端发不出去（登录失效/网络断）：改走局域网直连，设备本地 ubus 能
+        # 直接播 NAS 上的流，这条路完全不经米家
+        if self.lan.alive() and await self.lan.send("PLAY", url):
+            log.info("局域网直连推流 %s（云端不可用）", url)
+            return {"code": 0, "lan": True}
+        return None
 
     def media_url(self, filename):
         return f"{self.public_base}/media/{filename}"
 
-    def media_url_for_track(self, track):
+    def media_url_for_track(self, track, start=0, sync_at=None):
         """曲目播放地址：用短 id，避免超长 URL 被设备拒绝
 
         后缀以小爱能识别的真实格式为准 —— 曲库里存在 .flac 其实是 OggS 的文件，
         按后缀发过去设备可能不认，这里先嗅一眼前 16 字节。
+
+        start > 0 时带 ?start=秒，服务端会切一段从该秒开始的音频（断点续播）。
+        设备不支持 seek，只能这样绕。
+
+        设备不认的封装（ape/wma/wv/dsf 等）服务端会现场转 mp3，
+        这里后缀必须同步改成 .mp3 —— 后缀不对，设备拿到 mp3 也照样不播。
+
+        sync_at > 0 是组播对齐用的「放行时刻」（unix 秒）：服务端收到这条
+        地址后压着不回声，到点才一起放行，几台音箱于是同时出声。
         """
         ext = sniff_ext(track.path) or os.path.splitext(track.path)[1].lower() or ".mp3"
-        return f"{self.public_base}/m/{track.tid}{ext}"
+        if transcode.bitrate_for(track.path, self.cfg, ext):
+            ext = ".mp3"
+        url = f"{self.public_base}/m/{track.tid}{ext}"
+        qs = []
+        if start and float(start) > 0:
+            qs.append("start=%.3f" % float(start))
+        if sync_at:
+            qs.append("sync=%.3f" % float(sync_at))
+        if qs:
+            url += "?" + "&".join(qs)
+        return url
 
     def media_url_for_path(self, path):
         """本地音乐文件的播放地址（token = base64 路径 + 原扩展名）
 
         小爱靠 URL 后缀判断音频格式，缺后缀会静默不播，所以必须带上。
+        需要转码时同样改成 .mp3，理由同上。
         """
         ext = os.path.splitext(path)[1].lower() or ".mp3"
+        if transcode.bitrate_for(path, self.cfg, sniff_ext(path) or ext):
+            ext = ".mp3"
         token = base64.urlsafe_b64encode(path.encode("utf-8")).decode().rstrip("=")
         return f"{self.public_base}/audio/{token}{ext}"

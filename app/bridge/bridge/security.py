@@ -23,7 +23,8 @@ HUB_BASE = os.environ.get("XC_HUB") or "http://127.0.0.1:8900"
 COOKIE_NAME = "xc_token"
 
 # 音箱自己来拉音频，带不了 cookie；health 给探活用
-OPEN_PREFIXES = ("/health", "/media/", "/m/", "/audio/", "/api/auth/login")
+OPEN_PREFIXES = ("/health", "/media/", "/m/", "/on/", "/audio/",
+                 "/api/auth/login")
 
 _cache = {"mtime": -1.0, "token": ""}
 

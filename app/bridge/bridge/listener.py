@@ -22,12 +22,23 @@ class AuthError(Exception):
 
 
 class ConversationListener:
-    def __init__(self, auth, cfg):
+    def __init__(self, auth, cfg, device=None):
+        """device 不传就用 cfg.device（单设备兼容）。
+
+        多设备时由 main 为每台设备各建一个实例，各自维护 last_ts。
+        """
         self.auth = auth
         self.cfg = cfg
-        self.device_id = cfg.device.get("device_id", "")
-        self.hardware = cfg.device.get("hardware", "")
+        dev = device or cfg.device
+        self.device_id = dev.get("device_id", "")
+        self.hardware = dev.get("hardware", "")
+        self.name = dev.get("name", "") or self.device_id
         self.poll_sec = float(cfg.listen.get("poll_sec", 0.3))
+        # 会话期间的快轮询：这几秒里用户正要开口，记录一出现就得处理；
+        # 平时用 poll_sec 放宽，避免每秒七八次撞小米云（其限流阈值未公开）。
+        # fast_when 由 main 注入，返回 True 时用 fast_sec。
+        self.fast_sec = float(cfg.listen.get("fast_poll_sec", 0.12))
+        self.fast_when = None
         self.last_ts = int(time.time() * 1000)
         self._running = False
         self.auth_failed = False       # 给 WebUI 显示"需要重新扫码"
@@ -77,19 +88,23 @@ class ConversationListener:
             "time": rec.get("time") or 0,
             "query": (rec.get("query") or "").strip(),
             "answer": answer,
+            # 多设备下靠这个字段把指令送回发声的那台，不能靠全局配置
+            "device_id": self.device_id,
+            "device_name": self.name,
         }
 
     async def run(self, on_command):
         """主循环：发现新记录就回调 on_command(record)"""
         self._running = True
         log.info(
-            "开始监听 device=%s hardware=%s 间隔=%.2fs",
+            "开始监听 [%s] device=%s hardware=%s 间隔=%.2fs",
+            self.name,
             self.device_id,
             self.hardware,
             self.poll_sec,
         )
         while self._running:
-            delay = self.poll_sec
+            delay = self._delay()
             try:
                 rec = await self._fetch_once()
                 if rec and rec["time"] > self.last_ts:
@@ -97,7 +112,8 @@ class ConversationListener:
                     # 这个 lag 是「小米写好记录」到「我们拿到」的差，只含轮询间隔与
                     # 接口往返。小爱先开口的那一段在记录写入之前，压不掉，也不在这里。
                     lag = max(0, int(time.time() * 1000) - int(rec["time"]))
-                    log.info("新指令 [%s] %s（距记录 %dms）", rec["time"], rec["query"], lag)
+                    log.info("新指令 [%s][%s] %s（距记录 %dms）",
+                             self.name, rec["time"], rec["query"], lag)
                     # 不 await：让回调并发跑，避免阻塞下一次轮询
                     asyncio.create_task(self._safe_handle(on_command, rec))
                 if self._fail:
@@ -123,6 +139,20 @@ class ConversationListener:
                     log.warning("轮询异常: %s", e)
                 delay = min(30.0, max(self.poll_sec, self.poll_sec * (2 ** min(self._fail, 5))))
             await asyncio.sleep(delay)
+
+    def _delay(self):
+        """本轮轮询后睡多久。会话里收紧到 fast_sec，其余时间用 poll_sec。
+
+        实测（2026-11-20 22:20「让小笨蛋暂停播放」）：云端记录在识别完成时
+        就已写好，控制台 344ms 拿到，其中 300ms 是这 0.3 秒的轮询间隔。
+        收紧到 0.12 秒能把这段压到 ~120ms。
+        """
+        try:
+            if self.fast_when is not None and self.fast_when():
+                return self.fast_sec
+        except Exception:
+            pass
+        return self.poll_sec
 
     @staticmethod
     async def _safe_handle(cb, rec):

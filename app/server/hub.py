@@ -10,6 +10,7 @@
 """
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import platform
@@ -24,9 +25,10 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse, urlsplit, unquote
+from urllib.parse import (parse_qs, parse_qsl, quote, unquote, urlparse,
+                          urlsplit)
 
-VERSION = "1.5.81"
+VERSION = "1.6.0"
 
 PORT = int(os.environ.get("HUB_PORT") or 8900)
 # 桌面 iframe 走平台网关时挂在 /app/xiaoai-console/ 前缀下；直连端口则挂在 /
@@ -44,6 +46,323 @@ ETC_DIR = os.path.abspath(os.environ.get("HUB_ETC")
 # 小爱音箱桥接服务
 BRIDGE_DEFAULT = os.environ.get("HUB_BRIDGE") or "http://127.0.0.1:8790"
 
+
+# ---------- 飞牛音乐本地反代 ----------
+# 桥接跑在容器里，看不到宿主机的 Unix socket 与音乐库，所以由这里转一层。
+# 只接受回环与 Docker 私网来源，避免把整库音频暴露到局域网。
+FN_DB = os.environ.get("FN_DB") or \
+    "/usr/local/apps/@appdata/trim.music/db/music.db"
+FN_SOCK = os.environ.get("FN_SOCK") or "/var/run/trim_music.socket"
+FN_HOST = os.environ.get("FN_HOST") or "127.0.0.1:5666"
+FN_API = "/music/api/v1"
+_fn_state = {"tok": "", "at": 0.0}
+_fn_lock = threading.Lock()
+
+
+def _fn_ts(raw):
+    """2026-12-31 03:43:04.754+08:00 → unix 秒（服务器即本地时区）"""
+    s = str(raw or "").strip()[:19]
+    try:
+        return time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return 0.0
+
+
+def _fn_token(refresh=False):
+    with _fn_lock:
+        if not refresh and _fn_state["tok"] and time.time() - _fn_state["at"] < 300:
+            return _fn_state["tok"]
+        tok = ""
+        try:
+            import sqlite3
+            con = sqlite3.connect("file:%s?mode=ro" % FN_DB, uri=True, timeout=5)
+            try:
+                con.execute("PRAGMA query_only=1")
+                rows = con.execute(
+                    "select token, expired_at from user_token "
+                    "order by id desc limit 30").fetchall()
+            finally:
+                con.close()
+            now = time.time()
+            best = 0.0
+            for t, exp in rows:
+                ts = _fn_ts(exp)
+                if ts > now and ts > best:
+                    best, tok = ts, t
+        except Exception as e:
+            log("读飞牛令牌失败: %s" % e)
+        _fn_state["tok"] = tok
+        _fn_state["at"] = time.time()
+        return tok
+
+
+def _fn_conn(timeout=30):
+    class _C(http.client.HTTPConnection):
+        def connect(self):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            s.connect(FN_SOCK)
+            self.sock = s
+
+    return _C(FN_HOST, timeout=timeout)
+
+
+def _fn_get(path, timeout=25):
+    conn = _fn_conn(timeout)
+    try:
+        conn.request("GET", path, headers={
+            "Host": FN_HOST, "Cookie": "music-token=" + _fn_token()})
+        r = conn.getresponse()
+        return r.status, r.getheader("Content-Type"), r.read()
+    finally:
+        conn.close()
+
+
+def _fn_db_tracks(pid):
+    import sqlite3
+    sql = """
+        select t.guid, t.title, t.duration_ms, al.name, group_concat(ar.name, '/')
+          from playlist_track pt
+          join track t on t.id = pt.track_id
+          join audio_file a on a.id = t.audio_file_id
+           and coalesce(a.is_physical_file_deleted, 0) = 0
+          left join album al on al.id = t.album_id
+          left join track_artist ta on ta.track_id = t.id
+          left join artist ar on ar.id = ta.artist_id
+         where pt.playlist_id = (select id from playlist where guid = ?)
+         group by t.id
+         order by pt.id
+    """
+    con = sqlite3.connect("file:%s?mode=ro" % FN_DB, uri=True, timeout=5)
+    try:
+        con.execute("PRAGMA query_only=1")
+        rows = con.execute(sql, (pid,)).fetchall()
+    finally:
+        con.close()
+    out = []
+    for guid, title, ms, album, artists in rows:
+        out.append({
+            "id": str(guid or ""),
+            "name": title or "未知曲目",
+            "artist": (artists or "").replace(",", "/") or "未知歌手",
+            "album": album or "",
+            "duration": int(round((ms or 0) / 1000.0)),
+            "provider": "fn",
+            "online": False,
+            "source": "",
+        })
+    return out
+
+# ---------------- 飞牛音乐：音乐库分类读数 ----------------
+# 飞牛的 /track/list 不认 albumGuid / artistGuid / genreGuid（传什么都回全库），
+# 所以分类筛选一律直接读它自己的 music.db，只读打开、不写。
+
+_FN_ARTISTS = ("(select group_concat(ar.name, '/') from track_artist ta "
+               "join artist ar on ar.id = ta.artist_id where ta.track_id = t.id)")
+
+# 飞牛给每条 audio_file 维护了「物理文件已删除」标记：目录被重组、文件被移走
+# 之后，库里的记录仍指向旧路径，飞牛会把这个字段置 1。2026-12-01 实测全库
+# 4155 条中 2172 条标记为 1，抽查 150 条文件确实全部不存在；标记为 0 的抽查
+# 150 条全部存在 —— 这个标记是准的，曲库视图一律只列还在磁盘上的曲目。
+_FN_ALIVE = ("t.audio_file_id in (select id from audio_file "
+             "where coalesce(is_physical_file_deleted, 0) = 0)")
+
+
+def _fn_virtual_tracks(pid):
+    """虚拟歌单的曲目（每日推荐、音源扩展生成的网络歌单）
+
+    这类歌单在 music.db 里没有 playlist_track 行 —— 曲目是扩展运行时生成的，
+    所以查库只能拿到空。飞牛前端用的是 /track/playlist-detail/list，
+    这里照抄同一条路；返回的 audioSpec 里带真实时长（毫秒），
+    取它比按文件大小估算准确。
+    """
+    st, _ct, body = _fn_get(
+        FN_API + "/track/playlist-detail/list?playlistGuid=" + quote(pid, safe=""))
+    if st != 200:
+        raise RuntimeError("飞牛返回 HTTP %s" % st)
+    d = json.loads(body.decode("utf-8", "replace") or "{}")
+    rows = ((d.get("data") or {}).get("list") or [])
+    out = []
+    for it in rows:
+        spec = it.get("audioSpec") or {}
+        try:
+            sec = int(round((spec.get("duration") or 0) / 1000.0))
+        except (TypeError, ValueError):
+            sec = 0
+        names = [a.get("name") for a in (it.get("artists") or []) if a.get("name")]
+        album = (it.get("album") or {}).get("name") or it.get("albumName") or ""
+        out.append({
+            "id": str(it.get("guid") or it.get("id") or ""),
+            "name": it.get("title") or it.get("name") or "未知曲目",
+            "artist": "/".join(names) or it.get("artist") or "未知歌手",
+            "album": album,
+            "duration": sec,
+            "provider": "fn",
+            "online": False,
+        })
+    return out
+
+
+def _fn_q(sql, args=()):
+    import sqlite3
+    con = sqlite3.connect("file:%s?mode=ro" % FN_DB, uri=True, timeout=10)
+    try:
+        con.execute("PRAGMA query_only=1")
+        return con.execute(sql, args).fetchall()
+    finally:
+        con.close()
+
+
+def _fn_row_tracks(rows):
+    out = []
+    for guid, title, ms, album, artists in rows:
+        out.append({
+            "id": str(guid or ""),
+            "name": title or "未知曲目",
+            "artist": (artists or "").replace(",", "/") or "未知歌手",
+            "album": album or "",
+            "duration": int(round((ms or 0) / 1000.0)),
+            "provider": "fn",
+            "online": False,
+        })
+    return out
+
+
+def _fn_lib_albums(kw, page, limit):
+    off = (page - 1) * limit
+    like = "%" + kw + "%"
+    live = ("al.id in (select t.album_id from track t "
+            "join audio_file a on a.id = t.audio_file_id "
+            "where coalesce(a.is_physical_file_deleted, 0) = 0)")
+    total = _fn_q("select count(*) from album al where (? = '' or al.name like ?) "
+                  "and " + live, (kw, like))[0][0]
+    # 曲目数按 track 实算：album.total_track 有的是空的，直接显示会出一堆「0 首」
+    # 只算还在磁盘上的曲目：整张已失效的专辑不列出来，点进去也是空
+    rows = _fn_q(
+        "select al.id, al.guid, al.name, count(t.id) "
+        "from album al join track t on t.album_id = al.id "
+        "join audio_file a on a.id = t.audio_file_id "
+        "and coalesce(a.is_physical_file_deleted, 0) = 0 "
+        "where (? = '' or al.name like ?) "
+        "group by al.id order by 4 desc, al.name collate nocase limit ? offset ?",
+        (kw, like, limit, off))
+    ids = [r[0] for r in rows]
+    who = {}
+    if ids:
+        marks = ",".join("?" * len(ids))
+        for aid, name in _fn_q(
+                "select distinct t.album_id, ar.name from track t "
+                "join track_artist ta on ta.track_id = t.id "
+                "join artist ar on ar.id = ta.artist_id "
+                "where t.album_id in (%s)" % marks, ids):
+            if name:
+                who.setdefault(aid, []).append(name)
+    out = []
+    for aid, guid, name, cnt in rows:
+        out.append({"id": guid or "", "name": name or "未知专辑",
+                    "artist": "/".join(who.get(aid, [])[:2]),
+                    "count": int(cnt or 0)})
+    return {"list": out, "total": int(total)}
+
+
+def _fn_lib_artists(kw, page, limit):
+    off = (page - 1) * limit
+    like = "%" + kw + "%"
+    total = _fn_q(
+        "select count(*) from artist ar where (? = '' or ar.name like ?) "
+        "and exists (select 1 from track_artist ta join track t "
+        "on t.id = ta.track_id join audio_file a on a.id = t.audio_file_id "
+        "where ta.artist_id = ar.id "
+        "and coalesce(a.is_physical_file_deleted, 0) = 0)",
+        (kw, like))[0][0]
+    rows = _fn_q(
+        "select ar.guid, ar.name, count(distinct ta.track_id), "
+        "count(distinct t.album_id) "
+        "from artist ar "
+        "join track_artist ta on ta.artist_id = ar.id "
+        "join track t on t.id = ta.track_id "
+        "join audio_file a on a.id = t.audio_file_id "
+        "and coalesce(a.is_physical_file_deleted, 0) = 0 "
+        "where (? = '' or ar.name like ?) "
+        "group by ar.id order by 3 desc, ar.name collate nocase limit ? offset ?",
+        (kw, like, limit, off))
+    return {"list": [{"id": g or "", "name": n or "未知歌手",
+                      "count": int(tn or 0), "albums": int(an or 0)}
+                     for g, n, tn, an in rows],
+            "total": int(total)}
+
+
+def _fn_lib_genres():
+    rows = _fn_q(
+        "select g.guid, g.name, count(tg.track_id) from genre g "
+        "join track_genre tg on tg.genre_id = g.id "
+        "join track t on t.id = tg.track_id "
+        "join audio_file a on a.id = t.audio_file_id "
+        "and coalesce(a.is_physical_file_deleted, 0) = 0 "
+        "group by g.id having count(tg.track_id) > 0 order by 3 desc")
+    return {"list": [{"id": g or "", "name": n or "未知风格", "count": int(c or 0)}
+                     for g, n, c in rows],
+            "total": len(rows)}
+
+
+def _fn_lib_tracks(kind, guid, page, limit):
+    off = (page - 1) * limit
+    if kind == "album":
+        where = "t.album_id = (select id from album where guid = ?)"
+    elif kind == "artist":
+        where = ("t.id in (select track_id from track_artist where artist_id = "
+                 "(select id from artist where guid = ?))")
+    elif kind == "genre":
+        where = ("t.id in (select track_id from track_genre where genre_id = "
+                 "(select id from genre where guid = ?))")
+    elif kind == "favorite":
+        where, guid = "t.id in (select track_id from favorite_track)", ""
+    elif kind == "all":
+        where, guid = "1 = 1", ""
+    else:
+        where, guid = "0 = 1", ""
+    where = where + " and " + _FN_ALIVE
+    order = ("t.title collate nocase" if kind == "favorite" else
+             "al.name collate nocase, t.disc_no is null, t.disc_no, "
+             "t.track_no is null, t.track_no, t.title")
+    sql = ("select t.guid, t.title, t.duration_ms, al.name, " + _FN_ARTISTS +
+           " from track t left join album al on al.id = t.album_id "
+           "where " + where + " order by " + order + " limit ? offset ?")
+    total = _fn_q("select count(*) from track t where " + where,
+                  (guid,) if guid else ())[0][0]
+    rows = _fn_q(sql, ((guid,) if guid else ()) + (limit, off))
+    return {"list": _fn_row_tracks(rows), "total": int(total)}
+
+
+def _fn_lib_recent(page, limit, fav=False):
+    off = (page - 1) * limit
+    if fav:
+        base = ("from favorite_track ph join track t on t.id = ph.track_id "
+                "join audio_file a on a.id = t.audio_file_id "
+                "and coalesce(a.is_physical_file_deleted, 0) = 0 ")
+        order = "ph.updated_at desc"
+        total = _fn_q(
+            "select count(*) from favorite_track ph join track t "
+            "on t.id = ph.track_id join audio_file a "
+            "on a.id = t.audio_file_id "
+            "and coalesce(a.is_physical_file_deleted, 0) = 0")[0][0]
+    else:
+        base = ("from play_history ph join track t on t.id = ph.track_id "
+                "join audio_file a on a.id = t.audio_file_id "
+                "and coalesce(a.is_physical_file_deleted, 0) = 0 ")
+        order = "ph.updated_at desc"
+        total = _fn_q(
+            "select count(distinct t.id) from play_history ph join track t "
+            "on t.id = ph.track_id join audio_file a "
+            "on a.id = t.audio_file_id "
+            "and coalesce(a.is_physical_file_deleted, 0) = 0")[0][0]
+    rows = _fn_q(
+        "select t.guid, t.title, t.duration_ms, al.name, " + _FN_ARTISTS +
+        base + " left join album al on al.id = t.album_id "
+        "group by t.id order by " + order + " limit ? offset ?", (limit, off))
+    return {"list": _fn_row_tracks(rows), "total": int(total)}
+
+
 MIME = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -55,6 +374,33 @@ MIME = {
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
 }
+
+
+def _fn_track_file(guid):
+    """曲目 -> 磁盘上的真实文件
+
+    飞牛音乐不托管音频，曲库的每条记录就是本地的一个文件：
+    track.audio_file_id 指向 audio_file.path。这里把真实路径交给
+    bridge，由它按文件直接交付，不再经 HTTP 中转一遍。
+    """
+    import sqlite3
+    con = sqlite3.connect("file:%s?mode=ro" % FN_DB, uri=True, timeout=5)
+    try:
+        row = con.execute(
+            "select a.path, a.suffix, a.size, a.is_physical_file_deleted "
+            "from track t join audio_file a on a.id=t.audio_file_id "
+            "where t.guid=?", (guid,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return None
+    path, suffix, size, gone = row
+    ok = bool(path) and os.path.isfile(path) and os.access(path, os.R_OK)
+    return {"path": path or "",
+            "suffix": str(suffix or "").lower(),
+            "size": int(size or 0),
+            "exists": ok,
+            "deleted": int(gone or 0)}
 
 
 def log(*a):
@@ -623,7 +969,7 @@ BRIDGE_CONF = os.path.abspath(os.environ.get("HUB_BRIDGE_CONF")
                               or os.path.join(DATA_DIR, "bridge", "conf"))
 COOKIE_NAME = "xc_token"
 # 这些路径不做校验：/health 给探活用，音频给音箱自己拉（设备带不了 cookie）
-OPEN_PATHS = ("/health", "/media", "/m/", "/audio/")
+OPEN_PATHS = ("/health", "/media", "/m/", "/audio/", "/fnapi/")
 
 _auth_cache = {"mtime": -1.0, "data": {}}
 _fail_lock = threading.Lock()
@@ -930,6 +1276,156 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"ok": False, "error": "需要口令", "auth": True})
         return True
 
+
+    # ---------- 飞牛音乐反代 ----------
+    def _fn_peer_ok(self):
+        ip = self.address_string()
+        if ip in ("127.0.0.1", "::1", "unix"):
+            return True
+        if ip.startswith("172."):
+            try:
+                return 16 <= int(ip.split(".")[1]) <= 31
+            except ValueError:
+                return False
+        return False
+
+    # ---------- 飞牛音乐：音乐库分类 ----------
+    def _fnlib(self, path, query):
+        if not self._fn_peer_ok():
+            return self._json(403, {"ok": False, "error": "internal only"})
+        if not os.path.isfile(FN_DB):
+            return self._json(503, {"ok": False, "error": "飞牛音乐的曲库不在本机"})
+        q = dict(parse_qsl(query))
+        try:
+            page = max(1, int(q.get("page") or 1))
+            limit = min(300, max(1, int(q.get("limit") or 60)))
+        except ValueError:
+            page, limit = 1, 60
+        kw = str(q.get("q") or "").strip()
+        what = (path or "").strip("/") or "albums"
+        try:
+            if what == "albums":
+                d = _fn_lib_albums(kw, page, limit)
+            elif what == "artists":
+                d = _fn_lib_artists(kw, page, limit)
+            elif what == "genres":
+                d = _fn_lib_genres()
+            elif what == "recent":
+                d = _fn_lib_recent(page, limit)
+            elif what == "favorites":
+                d = _fn_lib_recent(page, limit, fav=True)
+            elif what == "tracks":
+                d = _fn_lib_tracks(str(q.get("kind") or "album"),
+                                   str(q.get("guid") or ""), page, limit)
+            else:
+                return self._json(404, {"ok": False, "error": "未知分类"})
+        except Exception as e:                       # noqa: BLE001
+            return self._json(500, {"ok": False,
+                                    "error": "%s: %s" % (type(e).__name__, e)})
+        return self._json(200, {"ok": True, "list": d["list"],
+                                "total": d.get("total", len(d["list"]))})
+
+    def _fnapi(self, path, query):
+        if not self._fn_peer_ok():
+            return self._json(403, {"ok": False, "error": "internal only"})
+        if path == "/path":
+            return self._fn_path(query)
+        if not _fn_token():
+            return self._json(503, {
+                "ok": False,
+                "error": "飞牛音乐没有可用令牌，先打开一次飞牛音乐"})
+        if path == "/stream":
+            return self._fn_stream(query)
+        if path == "/tracks":
+            q = dict(parse_qsl(query))
+            pid = str(q.get("playlist") or "").strip()
+            if not pid:
+                return self._json(400, {"ok": False, "error": "缺少 playlist"})
+            if pid.startswith("online:"):
+                try:
+                    return self._json(200, {"ok": True,
+                                            "tracks": _fn_virtual_tracks(pid)})
+                except Exception as e:               # noqa: BLE001
+                    return self._json(502, {
+                        "ok": False,
+                        "error": "取歌单失败：%s" % str(e)[:100]})
+            try:
+                return self._json(200, {"ok": True, "tracks": _fn_db_tracks(pid)})
+            except Exception as e:
+                return self._json(500, {"ok": False, "error": str(e)[:120]})
+        target = path + ("?" + query if query else "")
+        try:
+            st, ct, body = _fn_get(FN_API + target)
+        except Exception as e:
+            return self._json(502, {"ok": False,
+                                    "error": "连不上飞牛音乐：%s" % type(e).__name__})
+        return self._send(st, body, ct or "application/json; charset=utf-8")
+
+    def _fn_path(self, query):
+        q = dict(parse_qsl(query))
+        guid = str(q.get("guid") or "").strip()
+        if not guid:
+            return self._json(400, {"ok": False, "error": "缺少 guid"})
+        try:
+            r = _fn_track_file(guid)
+        except Exception as e:                        # noqa: BLE001
+            return self._json(500, {"ok": False, "error": str(e)[:120]})
+        if not r:
+            return self._json(404, {"ok": False, "error": "库里没有这条曲目"})
+        out = {"ok": True}
+        out.update(r)
+        return self._json(200, out)
+
+    def _fn_stream(self, query):
+        q = dict(parse_qsl(query))
+        guid = str(q.get("guid") or "").strip()
+        if not guid:
+            return self._json(400, {"ok": False, "error": "缺少 guid"})
+        # 设备播放时会带 Range: bytes=N- 做拖动与结构探测，必须透传给飞牛：
+        # 上游回 206 就原样透传状态码与 Content-Range；回 200 说明它不支持，
+        # 由 bridge 侧自行丢弃前缀字节兜底。
+        _rng = (self.headers.get("Range") or "").strip()
+        _h = {"Host": FN_HOST, "Cookie": "music-token=" + _fn_token()}
+        if _rng:
+            _h["Range"] = _rng
+        try:
+            conn = _fn_conn(40)
+            conn.request("GET",
+                         FN_API + "/track/stream?guid=" + quote(guid, safe=""),
+                         headers=_h)
+            r = conn.getresponse()
+        except Exception as e:
+            return self._json(502, {"ok": False,
+                                    "error": "取流失败：%s" % type(e).__name__})
+        try:
+            if r.status not in (200, 206):
+                return self._json(502, {"ok": False,
+                                        "error": "飞牛返回 %s" % r.status})
+            self.send_response(r.status)
+            self.send_header("Content-Type",
+                             r.getheader("Content-Type") or "audio/mpeg")
+            self.send_header("Cache-Control", "no-store")
+            if r.status == 206:
+                _cr = r.getheader("Content-Range")
+                if _cr:
+                    self.send_header("Content-Range", _cr)
+                self.send_header("Accept-Ranges", "bytes")
+            clen = r.getheader("Content-Length")
+            if clen:
+                self.send_header("Content-Length", clen)
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            if self.command != "HEAD":
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        finally:
+            conn.close()
+
     # ---------- 静态 ----------
     def _static(self, path):
         rel = unquote(path).lstrip("/")
@@ -996,6 +1492,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, library_roots())
             except Exception as e:
                 return self._json(500, {"ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+
+        if p.startswith("/fnlib/"):
+            return self._fnlib(p[len("/fnlib"):], u.query)
+
+        if p.startswith("/fnapi/"):
+            return self._fnapi(p[len("/fnapi"):], u.query)
 
         if p.startswith("/proxy/bridge"):
             path = p[len("/proxy/bridge"):] or "/"

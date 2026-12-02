@@ -4,14 +4,57 @@
     "password": "",
     "token_store": "./conf/.mi.token"
   },
+  "mijia": {
+    "enabled": false,
+    "aliases": {
+      "卫生间的灯": "浴霸",
+      "客厅的灯": "日光灯"
+    }
+  },
   "device": {
     "device_id": "",
     "hardware": "",
-    "name": ""
+    "name": "",
+    "mi_did": ""
+  },
+  "session": {
+    "enabled": true,
+    "idle_sec": 45,
+    "hold": true,
+    "auto_enter": false,
+    "enter": [
+      "进入对话",
+      "开始对话",
+      "聊一会",
+      "聊会儿",
+      "聊聊",
+      "聊聊天",
+      "说说话",
+      "陪我聊",
+      "陪我说话",
+      "跟我聊",
+      "唠嗑",
+      "闲聊"
+    ],
+    "exit": [
+      "退出对话",
+      "结束对话",
+      "不聊了",
+      "别聊了",
+      "退出聊天",
+      "结束聊天"
+    ],
+    "log": "./conf/chatlog.json",
+    "log_limit": 300,
+    "proactive": true,
+    "proactive_sec": 20,
+    "proactive_max": 2
   },
   "listen": {
     "enabled": true,
-    "poll_sec": 0.3
+    "poll_sec": 0.3,
+    "followup_sec": 8,
+    "repeat_hint": true
   },
   "wake": {
     "names": [
@@ -24,14 +67,14 @@
     "strip_after_match": true
   },
   "openclaw": {
-    "enabled": true,
+    "enabled": false,
     "base_url": "",
     "token": "",
     "agent_id": "",
     "session_key": "",
     "model": "",
     "timeout": 0,
-    "system_prefix": "你正在通过小爱音箱与用户语音对话。回答必须口语化、不超过60字、先给结论、不要用 markdown、不要输出列表和代码。"
+    "system_prefix": "你叫小龙虾，是接在小爱音箱上的语音助手。被问你是谁、叫什么名字时，直接照这句回答，不要换说法，也不要说「查不到小龙虾是什么」——那就是你自己。你的能力是回答这台 NAS 上的事：系统、网络、存储、容器、文件、下载任务这些。家电（灯、空调、插座、窗帘）不归你管，音箱本地能直接控制，被要求时回一句「你直接跟我说开灯就行」。做不到的直接说做不到，不要答应下来，也不要说「连上就能用」。你正在通过小爱音箱与用户语音对话，回答必须口语化、不超过60字、先给结论、不要用 markdown、不要输出列表和代码，不要反问用户。"
   },
   "router": {
     "openclaw_mode": "fallback",
@@ -64,7 +107,10 @@
       "重启"
     ],
     "commands_file": "./conf/commands.json",
-    "wake_local_intents": false
+    "wake_local_intents": false,
+    "openclaw_names": [
+      "小龙虾"
+    ]
   },
   "music": {
     "roots": [],
@@ -78,13 +124,51 @@
       ".wma"
     ],
     "mode": "shuffle",
+    "aux_mode": false,
     "index_cache": "./conf/music_index.json",
     "watchdog": {
       "interval": 12,
       "grace": 20
-    }
+    },
+    "resume_grace": 4
+  },
+  "transcode": {
+    "mode": "auto",
+    "bitrate": "192k",
+    "passthrough": [
+      ".mp3",
+      ".m4a",
+      ".flac",
+      ".wav",
+      ".ogg",
+      ".aac"
+    ]
   },
   "log_file": "./logs/bridge.log",
+  "group": {
+    "file": "./conf/groups.json",
+    "sync": {
+      "file": "./conf/sync.json",
+      "pre_roll_sec": 2.0,
+      "poll_sec": 10,
+      "fix_ms": 400,
+      "assume_lat_ms": 400,
+      "max_hold_sec": 8.0,
+      "correct": true
+    }
+  },
+  "online": {
+    "fallback": "smart",
+    "download": {
+      "enable": true,
+      "dir": "",
+      "quality": "exhigh",
+      "auto": "played",
+      "max_gb": 20,
+      "skip_existing": true
+    },
+    "daily_reset": "06:00"
+  },
   "speak": {
     "tts_mode": "edge",
     "edge_voice": "zh-CN-XiaoxiaoNeural",
@@ -115,6 +199,7 @@
       400,
       1000
     ],
+    "hold_cmd": "pause",
     "speech_char_ms": 260,
     "speech_base_ms": 1000,
     "speech_min_ms": 1200,

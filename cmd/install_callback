@@ -18,10 +18,48 @@ log() { echo "$1" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"; }
 mkdir -p "${TRIM_PKGVAR}" "${TRIM_PKGETC}" "${DATA}/conf" "${DATA}/media" "${DATA}/logs" 2>/dev/null
 chmod +x "${TRIM_APPDEST}/server/hub.py" 2>/dev/null
 
+# ---- 0. 用户配置保全 ----
+# 要保住的两样东西都是用户手工攒出来的，丢了很难补：
+#   config.json   唤醒词、曲库目录、音量/播报口径、模型与 OpenClaw 设置
+#   conf/commands.json  固定指令（「我起床了」开灯放歌这类一整句口令）
+# 做法：先把现存文件拷进 .keep/（同名文件保留最近 5 份 + 一份 .last），
+# 文件真的缺失时优先从 .last 恢复，恢复不出来才用随包发布的默认值。
+# 「真的缺失」包括数据目录被清、装到别的卷、回调顺序变化这几种情况。
+KEEP="${DATA}/.keep"
+keep_put() {
+    mkdir -p "${KEEP}" 2>/dev/null
+    _ts="$(date '+%Y%m%d-%H%M%S')"
+    for _p in config.json conf/commands.json; do
+        _src="${DATA}/${_p}"
+        [ -s "${_src}" ] || continue
+        _b="$(basename "${_p}")"
+        cp -f "${_src}" "${KEEP}/${_b}.${_ts}" 2>/dev/null
+        cp -f "${_src}" "${KEEP}/${_b}.last" 2>/dev/null
+        ls -1t "${KEEP}/${_b}."2* 2>/dev/null | tail -n +6 | while read -r _old; do
+            rm -f "${_old}" 2>/dev/null
+        done
+        log "已备份 ${_p} → .keep/${_b}.${_ts}"
+    done
+}
+keep_get() {
+    for _p in config.json conf/commands.json; do
+        _dst="${DATA}/${_p}"
+        _b="$(basename "${_p}")"
+        [ -s "${_dst}" ] && continue
+        [ -s "${KEEP}/${_b}.last" ] || continue
+        mkdir -p "$(dirname "${_dst}")" 2>/dev/null
+        cp -f "${KEEP}/${_b}.last" "${_dst}" 2>/dev/null \
+            && log "已从备份恢复 ${_p}（这次安装不覆盖你的设置）"
+    done
+}
+
+keep_put
+keep_get
+
 # ---- 1. 默认配置：只在没有 config.json 时写入，绝不覆盖已配置过的 ----
 if [ ! -f "${DATA}/config.json" ]; then
     cp -f "${APPDEST}/bridge/config.example.json" "${DATA}/config.json" 2>/dev/null \
-        && log "已写入默认 config.json"
+        && log "已写入默认 config.json（此前没有任何配置可恢复）"
 fi
 
 if [ -n "${TRIM_USERNAME:-}" ] && [ "${TRIM_USERNAME}" != "root" ]; then

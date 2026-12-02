@@ -1,0 +1,81 @@
+# 小爱 × OpenClaw 语音桥 + WebUI（Alpine 瘦身版）
+#
+# 与 Dockerfile 的差别只有两点：
+#   1. 基础镜像换成 python:3.11-alpine（musl），Debian 的 125MB 压到约 50MB
+#   2. 分两阶段构建，最终镜像里不留 pip / setuptools / wheel（约 12MB）
+# 业务代码一行没改。
+#
+# 构建：
+#   docker build -f Dockerfile.alpine -t xiaoai-bridge:alpine .
+
+# ---------- 构建阶段：装依赖 ----------
+FROM python:3.11-alpine AS build
+
+ARG PIP_INDEX=https://mirrors.aliyun.com/pypi/simple
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# musl 下如果某个 C 扩展没有 musllinux 轮子，这里备好编译链；
+# 装完即弃，不进最终镜像。
+RUN apk add --no-cache build-base libffi-dev
+
+WORKDIR /wheels
+COPY requirements.txt ./
+# pygments 必须在「同一层」里删掉：跨层删只会留下 whiteout，
+# 字节仍然留在上一层，镜像不会变小（第一次构建实测 102MB 没动）。
+# 它只被 rich 的语法高亮用，实测删掉后 miservice / rich.console / edge_tts 全部正常。
+RUN pip install --prefix=/install -i ${PIP_INDEX} -r requirements.txt \
+ && rm -rf /install/lib/python3.11/site-packages/pygments \
+           /install/lib/python3.11/site-packages/pygments-*.dist-info
+
+# ---------- ffmpeg 静态二进制 ----------
+# 取自 songloft 镜像的 /bin/ffmpeg：musl 全静态（--enable-static / -static），
+# 15.9MB，ffmpeg 8.0.1，含 flac/ape/alac/wavpack/wma/mp3/aac 解码 + lame 编码。
+# 用途只有一个：断点续播时用 `-ss N -c copy` 从第 N 秒切一段，不重编码。
+# 构建机需本地已有 songloft/songloft:latest（本机是 docker pull 下来的，可用
+#   docker run --rm --entrypoint sh songloft/songloft:latest -c 'ls -l /bin/ffmpeg' 核对）
+FROM songloft/songloft:latest AS ff
+
+# ---------- 运行阶段：只带运行时 ----------
+FROM python:3.11-alpine
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Shanghai
+
+# tzdata 是时区必需；其余运行库 Alpine 基础镜像已带
+RUN apk add --no-cache tzdata
+
+WORKDIR /app
+
+# 依赖从构建阶段复制，绕开 apt/apk 的构建残留
+COPY --from=build /install /usr/local
+
+# 静态 ffmpeg（16MB）：断点续播切片用；无动态依赖，直接可执行。
+# 注意：这里不能再跟一条 chmod —— 二进制已经是 755，而对它 chmod 会在新层里
+# 复制整份文件，等于凭空多出 16.7MB（第一次构建 126MB 就是这个原因）。
+COPY --from=ff /bin/ffmpeg /usr/local/bin/ffmpeg
+# 下面这条只读不写，不产生新层，兼作构建期自检
+RUN /usr/local/bin/ffmpeg -hide_banner -version \
+ && /usr/local/bin/ffmpeg -hide_banner -demuxers 2>/dev/null | grep -E ' (flac|ape|mp3|mov,mp4)' \
+ && /usr/local/bin/ffmpeg -hide_banner -muxers 2>/dev/null | grep -E ' (flac|mp3|ipod)'
+
+# 运行期用不到的东西：
+#   pip / setuptools / wheel   基础镜像自带，约 12MB。删掉只产生 whiteout，
+#                              镜像不会变小，所以这里保留（不删），留作排障用
+#   pygments                   已在构建阶段同层删除
+
+COPY main.py mcp_server.py ./
+COPY bridge/ ./bridge/
+COPY web/ ./web/
+
+RUN mkdir -p /app/conf /app/media /app/logs
+
+EXPOSE 8790
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD python -c "import urllib.request,sys; \
+sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8790/health', timeout=4).status == 200 else 1)"
+
+CMD ["python", "main.py", "--config", "config.json"]

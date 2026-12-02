@@ -14,6 +14,7 @@ import time
 import aiohttp
 
 from .agent import canonical, local_gateway_token, _is_local_url
+from .modeltest import TEST_PROMPT
 
 log = logging.getLogger("llm")
 
@@ -59,7 +60,10 @@ class Llm:
                 self.key = _tk
                 self.key_auto = True
         self.timeout = float(c.get("timeout") or 20)
-        self.system = (c.get("system") or DEFAULT_SYSTEM).strip()
+        # 原始值单独存一份：界面回显要显示「用户自己填了什么」，
+        # 而不是合并默认值之后的整段提示词，否则一保存就把默认词写死进配置
+        self.system_raw = (c.get("system") or "").strip()
+        self.system = self.system_raw or DEFAULT_SYSTEM
 
     @property
     def configured(self):
@@ -77,14 +81,20 @@ class Llm:
             "last_ms": self.last_ms,
             "last_at": self.last_at,
             "last_error": self.last_error,
+            "timeout": self.timeout,
+            "system": self.system_raw,
+            "system_default": DEFAULT_SYSTEM,
         }
 
-    async def chat(self, messages, timeout=None):
+    async def chat(self, messages, timeout=None, max_tokens=None):
         """一次对话，返回 {ok, reply, ms, error}。流式与非流式都兼容。"""
         if not self.configured:
             return {"ok": False, "reply": "", "ms": 0,
                     "error": "还没填 base_url 或模型名"}
         body = {"model": self.model, "stream": True, "messages": messages}
+        if max_tokens:
+            # 会话闲聊用：输出越短，生成越快、播报也越短（延迟大头在这里）
+            body["max_tokens"] = int(max_tokens)
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = "Bearer " + self.key
@@ -121,7 +131,7 @@ class Llm:
             return {"ok": False, "reply": "", "ms": self.last_ms,
                     "error": self.last_error}
 
-    async def chat_tools(self, messages, tools, timeout=None):
+    async def chat_tools(self, messages, tools, timeout=None, max_tokens=None):
         """带工具的一次调用（非流式）：返回 {ok, message, ms, error}
 
         非流式是为了拿到完整的 tool_calls；流式下工具参数是分片下发的，
@@ -132,6 +142,8 @@ class Llm:
         # 必须流式：这个端点非流式会挂住不返回（和 agent.py 遇到的情况一样），
         # 流式下工具参数是分片下发的，交给 _collect_tool_sse 按 index 拼装
         body = {"model": self.model, "messages": messages, "stream": True}
+        if max_tokens:
+            body["max_tokens"] = int(max_tokens)
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -170,7 +182,7 @@ class Llm:
             log.warning("llm 工具调用失败：%s", e)
             return {"ok": False, "ms": self.last_ms, "error": self.last_error}
 
-    async def test(self, text="只回两个字：通了"):
+    async def test(self, text=TEST_PROMPT):
         """界面上「测试连接」用：发一句话看能不能回"""
         msgs = [{"role": "system", "content": self.system},
                 {"role": "user", "content": text}]

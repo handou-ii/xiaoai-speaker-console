@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>小爱音箱控制台</title>
-<link rel="stylesheet" href="/ui/style.css?v=20261105c">
+<link rel="stylesheet" href="/ui/style.css?v=20261201a">
 <script>
 /* 被飞牛控制台以 ?embed=1 嵌入时，隐藏与控制台重复的 OpenClaw 卡（单独打开 8790 不受影响） */
 try {
@@ -37,9 +37,16 @@ try {
     <span class="badge" id="badge-device" data-state="unknown">
       <i class="dot"></i><span>设备</span>
     </span>
+    <select id="dev-pick" class="dev-pick" title="选择要控制的音箱" style="display:none"></select>
     <span class="badge" id="badge-library"><i class="dot"></i><span>曲库 —</span></span>
     <span class="badge" id="badge-account"><i class="dot"></i><span>账号</span></span>
     <span class="badge" id="badge-openclaw"><i class="dot"></i><span>后台</span></span>
+    <a class="icon-btn" id="btn-mijia" href="/ui/mijia.html" title="米家设备（手动开关灯、空调）">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 18h6"/><path d="M10 21h4"/>
+        <path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V16h5.6v-.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z"/>
+      </svg>
+    </a>
     <button class="icon-btn" id="btn-refresh" title="刷新">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
         <path d="M20 11a8 8 0 1 0-2.3 5.6"/><path d="M20 5v6h-6"/>
@@ -63,8 +70,8 @@ try {
           <div class="now-title" id="now-title">未在播放</div>
           <div class="now-meta" id="now-meta">选一首，或对小爱说「播放本地 晴天」</div>
           <div class="progress" id="progress-row" style="display:none">
-            <span class="progress-label">队列</span>
-            <div class="progress-bar" title="队列播放位置"><i id="progress-fill"></i></div>
+            <span class="progress-label" id="prog-time">0:00</span>
+            <div class="progress-bar" id="prog-bar" title="拖动可跳转"><i id="progress-fill"></i></div>
             <span id="queue-pos">—</span>
           </div>
         </div>
@@ -137,6 +144,133 @@ try {
       <div class="chips" id="artist-chips"></div>
       <div class="list compact" id="search-results">
         <div class="empty">输入关键词搜索</div>
+      </div>
+    </section>
+
+    <!-- 在线音乐（音源扩展，当前由飞牛音乐提供） -->
+    <section class="card online" data-ru="RU-10">
+      <div class="card-head">
+        <h2>在线音乐</h2>
+        <div class="head-actions">
+          <span class="tag" id="on-tag">未登录</span>
+          <button class="link-btn" id="btn-on-logout" hidden>退出</button>
+        </div>
+      </div>
+
+      <div id="on-login" hidden>
+        <p class="hint">在线曲库来自飞牛音乐的音源扩展，在飞牛那边登录后这里自动可用，不用单独扫码。</p>
+        <div class="qrdock"><canvas id="on-qr" width="188" height="188"></canvas></div>
+        <div class="row-inline">
+          <button class="mini-btn" id="btn-on-qr">刷新二维码</button>
+          <span class="hint" id="on-qr-hint">正在生成…</span>
+        </div>
+      </div>
+
+      <div id="on-main" hidden>
+        <div class="seg" id="on-tabs">
+          <button class="seg-btn on" data-src="search" type="button">搜索</button>
+          <button class="seg-btn" data-src="playlist" type="button">歌单</button>
+          <button class="seg-btn" data-src="daily" type="button">每日推荐</button>
+        </div>
+
+        <div class="searchbar" id="on-search-bar">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="on-search" placeholder="搜在线曲库，回车搜索" autocomplete="off">
+          <button class="mini-btn" id="btn-on-search">搜索</button>
+        </div>
+
+        <div class="row-inline" id="on-list-bar" hidden>
+          <button class="mini-btn" id="btn-on-back">← 返回歌单</button>
+          <span class="hint" id="on-list-title"></span>
+          <button class="mini-btn" id="btn-on-playall">全部播放</button>
+          <button class="mini-btn" id="btn-on-dlall" hidden>全部下载</button>
+        </div>
+
+        <div class="list compact" id="on-results">
+          <div class="empty">输入关键词搜索在线曲库</div>
+        </div>
+
+        <div class="row-inline" id="on-dlbar" hidden>
+          <label class="hint"><input type="checkbox" id="on-dl-enable"> 下载入库</label>
+          <select id="on-dl-quality" class="mini-select">
+            <option value="standard">标准 128k</option>
+            <option value="higher">较高 192k</option>
+            <option value="exhigh">极高 320k</option>
+            <option value="lossless">无损 FLAC</option>
+          </select>
+          <span class="hint" id="on-dl-status"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 听歌统计 -->
+    <section class="card stats" data-ru="RU-12">
+      <div class="card-head">
+        <h2>听歌统计</h2>
+        <div class="seg" id="st-range">
+          <button class="seg-btn on" data-d="7" type="button">7 天</button>
+          <button class="seg-btn" data-d="30" type="button">30 天</button>
+          <button class="seg-btn" data-d="90" type="button">90 天</button>
+          <button class="seg-btn" data-d="0" type="button">全部</button>
+        </div>
+      </div>
+      <p class="hint">每次起播记一条，时长按起播间隔估算；隔夜未切歌的按曲目时长算。</p>
+
+      <div class="st-kpis">
+        <div class="st-kpi">
+          <span>今天播放</span>
+          <b id="st-today">—</b>
+          <i id="st-today-sub">—</i>
+        </div>
+        <div class="st-kpi">
+          <span>今天时长</span>
+          <b id="st-today-dur">—</b>
+          <i>按起播间隔估算</i>
+        </div>
+        <div class="st-kpi">
+          <span>区间时长</span>
+          <b id="st-secs">—</b>
+          <i id="st-range-label">—</i>
+        </div>
+        <div class="st-kpi">
+          <span>听过</span>
+          <b id="st-tracks">—</b>
+          <i id="st-artists">—</i>
+        </div>
+      </div>
+
+      <div class="st-block">
+        <div class="st-head"><b>播放趋势</b><span id="st-trend-sub">—</span></div>
+        <div class="st-chart" id="st-chart"><div class="st-empty">读取中…</div></div>
+        <div class="st-axis" id="st-axis"></div>
+      </div>
+
+      <div class="st-cols">
+        <div class="st-block">
+          <div class="st-head"><b>听得最多的歌</b></div>
+          <div id="st-top-tracks"><div class="st-empty">读取中…</div></div>
+        </div>
+        <div class="st-block">
+          <div class="st-head"><b>听得最多的歌手</b></div>
+          <div id="st-top-artists"><div class="st-empty">读取中…</div></div>
+        </div>
+      </div>
+
+      <div class="st-block">
+        <div class="st-head"><b>几点在听</b><span>按起播时间统计，24 小时分布</span></div>
+        <div class="st-chart hours" id="st-hours"><div class="st-empty">读取中…</div></div>
+        <div class="st-axis" id="st-haxis"></div>
+      </div>
+
+      <div class="st-cols">
+        <div class="st-block">
+          <div class="st-head"><b>从哪来</b><span id="st-why-sub"></span></div>
+          <div id="st-why"><div class="st-empty">读取中…</div></div>
+        </div>
+        <div class="st-block">
+          <div class="st-head"><b>最近播放</b><span id="st-recent-sub"></span></div>
+          <div id="st-recent"><div class="st-empty">读取中…</div></div>
+        </div>
       </div>
     </section>
 
@@ -286,8 +420,22 @@ try {
         <p class="hint">名字覆盖不了时才用正则，比如要匹配「你帮我问问后台」。留空即可。</p>
       </details>
 
+      <div class="replybox">
+        <div class="replyhead">唤醒后的应答语</div>
+        <div class="replyrow">
+          <label for="sess-enter">进入对话时说</label>
+          <input id="sess-enter" maxlength="20" placeholder="在呢">
+        </div>
+        <div class="replyrow">
+          <label for="sess-exit">退出对话时说</label>
+          <input id="sess-exit" maxlength="20" placeholder="好">
+        </div>
+        <p class="hint">这两句越短越好：播报期间麦克风是关的，说太长会盖住你接话的头几个字。</p>
+      </div>
+
       <div class="btnrow">
         <button class="mini-btn accent" id="btn-wake-save">保存</button>
+        <button class="mini-btn" id="btn-reply-save">保存应答语</button>
         <span class="hint" id="wake-err"></span>
       </div>
 
@@ -330,6 +478,7 @@ try {
         </div>
         <div class="field"><label>动作</label><select id="cmd-action"></select></div>
         <div class="field" id="f-path"><label>文件夹</label><input id="cmd-path" placeholder="/vol1/1000/音乐/我的歌单"></div>
+        <div class="field" id="f-name"><label>歌单名</label><input id="cmd-plname" placeholder="留空＝我喜欢的音乐"><span class="hint">在线歌单，填关键词即可</span></div>
         <div class="field" id="f-query"><label>搜索词</label><input id="cmd-query" placeholder="留空＝整个文件夹"></div>
         <div class="field" id="f-mode"><label>模式</label>
           <select id="cmd-mode">
@@ -377,6 +526,37 @@ try {
     </section>
 
     <!-- 最近交互 -->
+    <section class="card link" data-ru="RU-11">
+      <div class="card-head">
+        <h2>音响 ↔ NAS 链路</h2>
+        <span class="tag" id="link-tag">—</span>
+      </div>
+      <div class="linkmap">
+        <div class="lnode" id="lnode-dev">
+          <b>音响</b>
+          <small id="link-dev-ip">—</small>
+          <em id="link-dev-hint">—</em>
+        </div>
+        <div class="lwire" id="lwire">
+          <span class="lwire-pulse"></span>
+          <span class="lwire-text" id="link-wire">—</span>
+        </div>
+        <div class="lnode" id="lnode-nas">
+          <b>NAS</b>
+          <small id="link-nas-ip">—</small>
+          <em>控制台 8790 · 识别 18801</em>
+        </div>
+      </div>
+      <div class="lchans" id="link-channels"></div>
+      <div class="card-head sub">
+        <h2>链路流水</h2>
+        <span class="tag" id="link-ev-count">0 条</span>
+      </div>
+      <div class="list log" id="link-events">
+        <div class="empty">还没有链路记录</div>
+      </div>
+    </section>
+
     <section class="card history" data-ru="RU-09">
       <div class="card-head">
         <h2>最近交互</h2>
@@ -398,6 +578,7 @@ try {
 
 <div class="toast" id="toast"></div>
 
-<script src="/ui/app.js?v=20261105c"></script>
+<script src="/ui/qrcode.min.js?v=20261115a"></script>
+<script src="/ui/app.js?v=20261201a"></script>
 </body>
 </html>
