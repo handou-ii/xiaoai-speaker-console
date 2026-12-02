@@ -559,7 +559,12 @@ class Player:
         # 端点直出（_url 换成 /m/），设备几乎边下边播，不该吃在线那 7.5 秒
         # 缓冲余量，否则每首播完都白静默六七秒才切下一首（2026-12-01 20:04
         # 实测：4:23 的歌进度条走到 4:30 才切）。
-        _via_local = (not is_online) or bool(getattr(t, "local_path", ""))
+        # 飞牛曲目就算不在库内（/on/ 分支），服务端也是先整首 _fn_cache
+        # 落盘再 FileResponse 本地交付（日志：on 落盘 X.mp3 N.MB），同样
+        # 不需在线缓冲余量。2026-12-02 13:08 实测：186s 起播 191s 的歌
+        # 白等了 7.5 秒才切，界面卡在 3:17/3:11 正是这段时间。
+        _via_local = ((not is_online) or bool(getattr(t, "local_path", ""))
+                      or getattr(t, "provider", "") == "fn")
         url = self._url(t, start, sync_at=sync_at)
         await self.speaker.play_url(url, interrupt=True)
         self._online_misses = 0
