@@ -10,3 +10,15 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.log
+
+# 运行态配置与凭据（装了就是自己的，绝不入库）
+conf/
+data/
+config.json
+auth.json
+.mi.token
+memory.db
+*.db
+*.db-wal
+*.db-shm
+*.session

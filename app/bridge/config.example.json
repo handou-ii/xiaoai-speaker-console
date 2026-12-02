@@ -7,8 +7,7 @@
   "mijia": {
     "enabled": false,
     "aliases": {
-      "卫生间的灯": "浴霸",
-      "客厅的灯": "日光灯"
+      "客厅的灯": "客厅主灯"
     }
   },
   "device": {
@@ -110,7 +109,14 @@
     "wake_local_intents": false,
     "openclaw_names": [
       "小龙虾"
-    ]
+    ],
+    "wol": {
+      "mac": "",
+      "broadcast": "192.168.1.255",
+      "ports": [
+        9
+      ]
+    }
   },
   "music": {
     "roots": [],

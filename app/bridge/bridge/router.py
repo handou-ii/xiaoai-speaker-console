@@ -26,9 +26,10 @@ from .session import (SESSION_CMD_RE, SESSION_LLM_SYSTEM, MAX_REPLY_TOKENS,
 
 log = logging.getLogger("router")
 
-# Wake-on-LAN：局域网电脑（192.168.5.38）
-MAC = "18:31:BF:B9:05:2C"
-TARGETS = [("255.255.255.255", 9), ("192.168.5.255", 9), ("192.168.5.255", 7)]
+# Wake-on-LAN：目标机网卡地址与广播地址一律从配置读，代码里不留真实值。
+# 配置位置：bridge/config.json 的 router.wol
+#   {"mac": "AA:BB:CC:DD:EE:FF", "broadcast": "192.168.1.255", "ports": [9, 7]}
+# 没填 mac 时这条指令只回一句提示，不发包。
 
 
 _last_rescan = 0.0   # 上次强制重扫曲库的时间（节流用）
@@ -918,12 +919,28 @@ class Router:
     async def _wake_pc(self):
         """直接发 Wake-on-LAN 魔术包唤醒局域网电脑，不经过 OpenClaw。"""
         import socket
-        mac = MAC
-        targets = TARGETS
+        r = self.bridge.cfg.get("router")
+        c = (r.get("wol") if isinstance(r, dict) else None) or {}
+        mac = str(c.get("mac") or "").strip()
+        bcast = str(c.get("broadcast") or "").strip() or "255.255.255.255"
         try:
-            mb = bytes.fromhex(str(mac).replace(":", "").replace("-", ""))
+            ports = [int(p) for p in (c.get("ports") or [9])]
+        except (TypeError, ValueError):
+            ports = [9]
+        if not mac:
+            log.warning("wake_pc: 未配置 router.wol.mac，跳过发送")
+            return "开机指令没配置：请在 config.json 的 router.wol.mac 里填目标机网卡地址"
+        targets = [("255.255.255.255", 9)]
+        for p in ports:
+            if (bcast, p) not in targets:
+                targets.append((bcast, p))
+        try:
+            mb = bytes.fromhex(str(mac).replace(":", "").replace("-", "").replace(" ", ""))
         except ValueError:
             log.warning("wake_pc: MAC 配置不合法 %r", mac)
+            return "MAC 地址配置不对"
+        if len(mb) != 6:
+            log.warning("wake_pc: MAC 长度不对 %r", mac)
             return "MAC 地址配置不对"
         payload = b"\xff" * 6 + mb * 16
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -936,7 +953,7 @@ class Router:
             except OSError as exc:
                 log.warning("wake_pc: 发送 %s:%s 失败 %s", addr, port, exc)
         sock.close()
-        log.info("wake_pc: 魔术包已发往 %d/%d 个地址，MAC=%s", ok, len(targets), mac)
+        log.info("wake_pc: 魔术包已发往 %d/%d 个地址，MAC=%s***", ok, len(targets), mac[:8])
         return "开机包已发送" if ok else "开机包发送失败"
 
     def _build(self, cmd, intent):
