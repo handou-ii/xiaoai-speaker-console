@@ -29,12 +29,49 @@ def best_match(query, rows):
     打分必然要靠阈值调参，调不准就是随机播错歌，比不播更糟。
     """
     q = _norm_text(query)
+    qk = _cloud_key(query)
     if not q:
         return None
-    hits = [r for r in rows if _norm_text(r.get("name")) and
-            (_norm_text(r.get("name")) in q or q in _norm_text(r.get("name")))]
+
+    def _name_hit(row):
+        name = row.get("name")
+        n = _norm_text(name)
+        if not n:
+            return False
+        if n in q or q in n:
+            return True
+        # 「老牛 (Live)」这类带版本后缀的歌名，归一化后与「周深唱的老牛」
+        # 不互为子串，会被整条漏掉，于是周深版根本进不了候选集
+        # （2026-12-02 16:22 实测）。用 _cloud_key 去掉括号里的版本说明
+        # 再比一次。
+        k = _cloud_key(name)
+        return bool(k and k in qk)
+
+    hits = [r for r in rows if _name_hit(r)]
     if not hits:
         return None
+    # 只比歌名会把「周深唱的老牛」播成刘柳松的《老牛》（2026-12-02 16:08
+    # 实测）。查询里点了歌手就只认这位歌手的版本：候选的 artist 拆成单人后
+    # 出现在查询里即算点名；一个都没点名才退回取第一条。
+    def _arts(row):
+        a = str(row.get("artist") or "")
+        return [_norm_text(x) for x in re.split(r"[/&,、;；]", a) if _norm_text(x)]
+
+    named = set()
+    for r in rows:
+        for a in _arts(r):
+            if a and a in q:
+                named.add(a)
+    if named:
+        only = [r for r in hits if any(a in named for a in _arts(r))]
+        return only[0] if only else None
+    # 「老牛 live」这种点名了版本的说法：同名的几个版本里优先带这个版本词的
+    # （2026-12-02 16:24 实测，不筛就会播录音室版）。
+    for w in ("live", "现场", "伴奏", "翻唱", "纯音乐", "remix", "dj"):
+        if w in q:
+            same = [r for r in hits if w in _norm_text(r.get("name"))]
+            if same:
+                return same[0]
     return hits[0]
 
 

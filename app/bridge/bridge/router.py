@@ -1036,7 +1036,7 @@ class Router:
                 action = lambda fn=fn: getattr(self.bridge.player, fn)(f"指令：{name}")
             else:
                 action = lambda fn=fn: getattr(self.bridge.player, fn)()
-            return Plan(True, reply or word, action,
+            return Plan(True, reply or "", action,
                         source=f"custom:{cmd['id']}", note=name,
                         owns_playback=True)
 
@@ -1114,7 +1114,10 @@ class Router:
         async def run():
             return _quiet(await online_search_play(self.bridge, q, limit))
 
-        return Plan(True, "为你播放%s" % q, run, source="local",
+        # 不预先播「为你播放X」：搜索一两秒就出结果，预先念一遍等于让用户
+        # 多等一次 TTS（36 字实测 13 秒，2026-12-02 16:07）。歌开始放本身
+        # 就是反馈，搜不到时由 _run_plan 念 error。
+        return Plan(True, "", run, source="local",
                     note="本地曲库（飞牛音乐）", owns_playback=True,
                     detail={"query": q, "provider": "fn"})
 
@@ -1200,20 +1203,22 @@ class Router:
 
     async def _builtin(self, intent, play=True):
         """play=False 时只处理命令词（暂停/切歌/音量/模式/状态），不判"播放什么" """
+        # 控制类不垫话：动作本身就是反馈，念一句要多等 2-3 秒 TTS
+        # （2026-12-02 16:20 实测「下一首」4 秒）。失败仍会念 error。
         if RE_PAUSE.search(intent):
-            return Plan(True, "先停一下", lambda: self.bridge.player.pause("语音暂停"),
+            return Plan(True, "", lambda: self.bridge.player.pause("语音暂停"),
                         owns_playback=True)
         if RE_RESUME.search(intent):
-            return Plan(True, "接着放", lambda: self.bridge.player.resume("语音恢复"),
+            return Plan(True, "", lambda: self.bridge.player.resume("语音恢复"),
                         owns_playback=True)
         if RE_NEXT.search(intent):
-            return Plan(True, "换下一首", lambda: self.bridge.player.next(),
+            return Plan(True, "", lambda: self.bridge.player.next(),
                         owns_playback=True)
         if RE_PREV.search(intent):
-            return Plan(True, "回上一首", lambda: self.bridge.player.prev(),
+            return Plan(True, "", lambda: self.bridge.player.prev(),
                         owns_playback=True)
         if RE_STOP.search(intent):
-            return Plan(True, "好，停了", lambda: self.bridge.player.stop("语音停止"),
+            return Plan(True, "", lambda: self.bridge.player.stop("语音停止"),
                         owns_playback=True)
 
         m = RE_VOL_SET.search(intent)
@@ -1564,13 +1569,16 @@ class Router:
         mode = a.get("mode") if a.get("mode") in ("seq", "shuffle", "loop") else "seq"
 
         if atype == "play_playlist":
-            text = reply or (f"放你的歌单「{nm}」" if nm else "放你的歌单")
+            # 不再念默认文案：取歌单一两秒就起播，先念一句等于让用户多等
+            # 一次 TTS（2026-12-02 16:20 实测「播放周杰伦」固定指令 5.3 秒）。
+            # 用户自己在规则里填了 reply 才念。
+            text = reply or ""
             detail = {"playlist": nm, "online": True}
 
             async def run():
                 return _quiet(await online_playlist(self.bridge, nm, mode))
         elif atype == "play_daily":
-            text = reply or "放今日推荐"
+            text = reply or ""
             detail = {"daily": True, "online": True}
 
             async def run():
@@ -1584,7 +1592,7 @@ class Router:
                 limit = int(a.get("limit") or 5)
             except (TypeError, ValueError):
                 limit = 5
-            text = reply or f"为你播放{q}"
+            text = reply or ""
             detail = {"query": q, "limit": limit, "online": True}
             # 按歌手搜时会连播几首，随机模式才有意义；单曲无所谓
             m2 = mode if mode != "seq" else ""

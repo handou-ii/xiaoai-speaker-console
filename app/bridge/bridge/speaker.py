@@ -919,7 +919,7 @@ class Speaker:
         #   speech_char_ms  每字估算毫秒、speech_base_ms 固定开销、speech_min_ms 下限
         #   speech_margin_ms 估算外的余量、start_wait_ms 等进入播放态的上限、poll_ms 轮询间隔
         est = max(self._ms("speech_min_ms", 1200),
-                  len(text) * self._ms("speech_char_ms", 260)
+                  len(text) * self._ms("speech_char_ms", 200)
                   + self._ms("speech_base_ms", 1000))
         t0 = time.time()
         deadline = t0 + est + self._ms("speech_margin_ms", 2500)
@@ -967,10 +967,15 @@ class Speaker:
                 if not started and time.time() - t0 > self._ms("start_wait_ms", 2000):
                     break                      # 一直没进入播放态，不再空等
                 await asyncio.sleep(self._ms("poll_ms", 200))
+            # 等待时长仍按字数估算：点歌链路已经不预播报了（2026-12-02），
+            # 走到这里的都是「确实要念完」的话（闲聊、状态、错误提示），
+            # 按上限截断只会让播报念到一半停住。仅把估算系数调到接近实际
+            # 语速（config.timing.speech_char_ms 200）。
             remain = est - (time.time() - t0)
             if remain > 0:
                 await asyncio.sleep(remain)
-            log.info("原生播报按字数估算结束（%.1fs，未取到结束状态）", time.time() - t0)
+            log.info("原生播报按字数估算结束（%.1fs，%s）", time.time() - t0,
+                     "已确认起播" if started else "未确认起播")
         finally:
             if muted:
                 self._hold_mute = False

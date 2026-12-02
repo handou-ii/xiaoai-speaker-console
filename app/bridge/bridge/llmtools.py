@@ -1145,9 +1145,10 @@ async def online_search_play(bridge, query, limit=5, mode=""):
     r = await bridge.player.play_online(tracks, mode)
     if not r.get("ok"):
         return _fail("这首暂时播不了：%s" % (r.get("error") or "没有可用音源"))
+    # 点歌成功不再念「为你播放X」：歌已经开始放，再念一遍只让用户多等一次
+    # TTS（2026-12-02 16:07 实测 36 字需 13 秒）。失败仍由 _run_plan 念 error。
     return {"ok": True, "count": len(tracks), "online": True, "match": how,
-            "spoken": "为你播放%s，%d 首" % (tracks[0].get("name") or "第一首",
-                                          len(tracks))}
+            "spoken": ""}
 
 
 # ---------- 米家设备（控制台自己的 xiaomiio 通道，直连不转发） ----------
