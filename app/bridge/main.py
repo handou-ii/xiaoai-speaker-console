@@ -980,10 +980,16 @@ class Bridge:
             elif bare_plan:
                 log.info("指令=%r → %s %s（未带唤醒词）", intent, plan.source, plan.note)
             else:
-                log.info("命中「%s」(%s)，指令=%r → %s %s",
-                         getattr(self.matcher, "last_name", "") or "?",
-                         getattr(self.matcher, "last_scope", "") or "-",
-                         intent, plan.source, plan.note)
+                # 配了模型时正则不跑，last_name 恒为空，原先会打成「命中「?」」，
+                # 排查时全是误导（2026-12-02）。没有规则名就不印这一段。
+                _ln = getattr(self.matcher, "last_name", "") or ""
+                _ls = getattr(self.matcher, "last_scope", "") or ""
+                if _ln:
+                    log.info("命中「%s」(%s)，指令=%r → %s %s",
+                             _ln, _ls or "-", intent, plan.source, plan.note)
+                else:
+                    log.info("规则未命中，指令=%r → %s %s",
+                             intent, plan.source, plan.note)
             item = self.history.command(text, intent, stage="running",
                                         route=plan.source, note=plan.note,
                                         plan=plan.reply)

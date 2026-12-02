@@ -18,6 +18,48 @@ DEFAULT_EXTS = [".mp3", ".flac", ".m4a", ".wav", ".ape", ".ogg", ".wma"]
 # 索引结构有改动时 +1，旧缓存自动失效
 CACHE_VERSION = 6
 
+# 新装后 music.roots 是空的，本地曲库等于不存在：「播放本地许嵩歌曲」会被
+# 判成「曲库里没有许嵩」再转在线（2026-12-02 实测）。这里在 roots 为空时
+# 到常见存储目录里找一次，命中就写回配置，之后一律以配置为准。
+AUTO_BASE_DIRS = ("/vol1", "/vol2", "/vol3", "/vol4")
+AUTO_EXACT = ("音乐文件", "音乐", "Music", "music", "MusicFiles", "音乐库")
+
+
+def discover_music_roots(limit=3):
+    """在常见挂载点下找音乐目录。只看「存储池/用户/名字」两层，不递归。"""
+    exact, fuzzy = [], []
+    for base in AUTO_BASE_DIRS:
+        try:
+            if not os.path.isdir(base):
+                continue
+            pools = sorted(os.listdir(base))[:20]
+        except OSError:
+            continue
+        for pool in pools:
+            pdir = os.path.join(base, pool)
+            try:
+                if not os.path.isdir(pdir):
+                    continue
+                names = os.listdir(pdir)
+            except OSError:
+                continue
+            for nm in names:
+                fp = os.path.join(pdir, nm)
+                try:
+                    if not os.path.isdir(fp):
+                        continue
+                except OSError:
+                    continue
+                if nm in AUTO_EXACT:
+                    exact.append(fp)
+                elif "音乐" in nm or "歌曲" in nm:
+                    fuzzy.append(fp)
+    out = []
+    for fp in (exact or fuzzy):
+        if fp not in out:
+            out.append(fp)
+    return out[:limit]
+
 # 目录/文件名里的格式噪音：「周杰伦无损fla」「320k」「全集」这类
 NOISE = re.compile(
     r"(无损|高音质|正版|flac|fla|mp3|ape|wav|wma|320k|320|hq|cd\d{1,2}|"
@@ -219,6 +261,16 @@ class MusicLibrary:
         self.by_id = {}
         self.loaded_at = 0
         self._reused = 0
+        if not self.roots:
+            found = discover_music_roots()
+            if found:
+                self.roots = list(found)
+                try:
+                    self.cfg.set("music", "roots", value=list(found))
+                    self.cfg.save()
+                except Exception as e:          # noqa: BLE001
+                    log.warning("曲库目录自动写入配置失败（本次仍按它扫描）：%s", e)
+                log.info("曲库目录为空，自动使用：%s", " / ".join(found))
 
     # ---------- 扫描 ----------
     def _collect(self, root, seen, old=None):

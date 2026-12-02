@@ -925,6 +925,15 @@ class Speaker:
         deadline = t0 + est + self._ms("speech_margin_ms", 2500)
         started = False
         muted = False
+        started_at = 0.0
+        false_hits = 0
+        # 至少念过这么久才算「念完」。原先只要 started 之后查到一次空态就
+        # return，6 个字那条 0.8 秒就判结束（2026-12-02 14:22:26 实测），
+        # 后一句 stop + play 紧跟着来，尾音被切。取估算时长的 75% 作下限，
+        # 并要求连续两次空态（避免云查询抖动误判）。
+        # est 是秒；这里统一用秒比较，别再除以 1000（2026-12-02 实测写成
+        # int(est*0.75) 后又被 /1000，保护等于没加，1.2 秒就判念完）。
+        done_min = max(self._ms("speech_done_min_ms", 900), est * 0.75)
         try:
             while time.time() < deadline:
                 # 单次查询给 1.2 秒上限：这条走米家云，设备忙时会拖到好几秒，
@@ -935,7 +944,10 @@ class Speaker:
                 except asyncio.TimeoutError:
                     playing = None
                 if playing is True:
+                    if not started:
+                        started_at = time.time()
                     started = True
+                    false_hits = 0
                     if not muted:
                         # 已经在念我们这句了：这期间原生插不进来（同一路播放器），
                         # 把压制停掉，ubus 全留给状态查询。否则每 0.2 秒一次 stop
@@ -945,8 +957,13 @@ class Speaker:
                         self._hold_mute = True
                         muted = True
                 elif playing is False and started:
-                    log.info("原生播报念完（%.1fs）", time.time() - t0)
-                    return
+                    false_hits += 1
+                    if (false_hits >= 2
+                            and time.time() - started_at >= done_min):
+                        log.info("原生播报念完（%.1fs）", time.time() - t0)
+                        return
+                else:
+                    false_hits = 0
                 if not started and time.time() - t0 > self._ms("start_wait_ms", 2000):
                     break                      # 一直没进入播放态，不再空等
                 await asyncio.sleep(self._ms("poll_ms", 200))

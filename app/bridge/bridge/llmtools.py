@@ -1129,7 +1129,7 @@ async def online_search_play(bridge, query, limit=5, mode=""):
     limit = max(1, min(int(limit or 5), 20))
     rows = await asyncio.to_thread(ne.search, q, max(10, limit * 2))
     if not rows:
-        return _fail("在线曲库里没搜到「%s」" % q)
+        return _fail("曲库里没搜到「%s」" % q)
     hit = online_mod.best_match(q, rows)
     if hit:
         tracks, how = [hit], "单曲"
@@ -1138,15 +1138,15 @@ async def online_search_play(bridge, query, limit=5, mode=""):
         qn = online_mod._norm_text(q)
         same = [r for r in rows if qn and qn in online_mod._norm_text(r.get("artist"))]
         if not same:
-            return _fail("在线曲库有 %d 个结果，但没有和「%s」对得上的" % (len(rows), q),
-                         "no confident match")
+            return _fail("曲库里有 %d 首相近的，但没有和「%s」对得上的，换个说法试试"
+                         % (len(rows), q), "no confident match")
         tracks, how = same[:limit], "歌手"
     mode = mode or ("one" if len(tracks) == 1 else "seq")
     r = await bridge.player.play_online(tracks, mode)
     if not r.get("ok"):
         return _fail("这首暂时播不了：%s" % (r.get("error") or "没有可用音源"))
     return {"ok": True, "count": len(tracks), "online": True, "match": how,
-            "spoken": "放上了，%s，%d 首" % (tracks[0].get("name") or "第一首",
+            "spoken": "为你播放%s，%d 首" % (tracks[0].get("name") or "第一首",
                                           len(tracks))}
 
 
@@ -1579,7 +1579,31 @@ async def run_tool(name, args, bridge):
             return {"ok": False, "error": "查询词为空"}
         tracks = lib.search(q, limit=_clip(a.get("limit"), 1, 20, 5))
         if not tracks:
-            # 搜不到要当成失败回给模型，它才会改口说「没有」而不是继续硬播
+            # 文件索引只是飞牛库的快照，空索引不等于飞牛里没有（2026-12-02
+            # 装完未配目录时索引 0 首，模型据此回「曲库里没有许嵩」，实际
+            # 飞牛有 93 首）。这里回落飞牛曲库，结果标 provider=fn 交给
+            # play_online 播，别让模型对用户说「没有」。
+            fn = _online(bridge)
+            rows = []
+            if fn is not None:
+                try:
+                    rows = await asyncio.to_thread(fn.search, q, 10)
+                except Exception as e:                 # noqa: BLE001
+                    log.warning("飞牛曲库搜索失败：%s", str(e)[:100])
+            # 飞牛的搜索是模糊的：查「不存在的东西zzz」也能回 50 条（林俊杰
+            # 的《不存在的情人》之类）。不按包含关系筛一遍，模型会拿去硬播。
+            qn = online_mod._norm_text(q)
+            rows = [r for r in (rows or [])
+                    if qn and (qn in online_mod._norm_text(r.get("name"))
+                               or qn in online_mod._norm_text(r.get("artist")))]
+            if rows:
+                return {"ok": True, "count": len(rows), "provider": "fn",
+                        "tracks": [{"id": r.get("id"), "name": r.get("name"),
+                                    "artist": r.get("artist"),
+                                    "online": bool(r.get("online"))}
+                                   for r in rows[:5]],
+                        "note": "文件索引没命中，以下来自飞牛音乐曲库；播放用 play_online"}
+            # 两边都没有才是真的没有
             return {"ok": False, "error": "曲库里没有「%s」" % q}
         out = {"ok": True, "count": len(tracks),
                "tracks": [{"id": t.tid, "name": t.name, "artist": t.artist,
@@ -1690,7 +1714,16 @@ async def run_tool(name, args, bridge):
         else:
             tracks = lib.pick(q, mode, limit) if q else lib.random_pick(limit or 20)
         if not tracks:
-            return {"ok": False, "error": "曲库里没有匹配的歌" if q else "曲库是空的"}
+            # 索引空/没命中时先问飞牛曲库：它才是这个项目的曲库本体
+            if q:
+                r = await online_search_play(bridge, q, min(limit or 5, 10))
+                if r.get("ok"):
+                    r["source"] = "fn"
+                    r["note"] = "文件索引没命中，按飞牛音乐曲库播放"
+                    return r
+                return {"ok": False,
+                        "error": r.get("error") or ("曲库里没有「%s」" % q)}
+            return {"ok": False, "error": "曲库是空的（还没扫到音乐文件）"}
         await player.start_tracks(tracks, mode)
         out = {"ok": True, "count": len(tracks), "mode": MODE_NAMES[mode],
                "first": _nice(tracks[0]),

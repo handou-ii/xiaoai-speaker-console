@@ -214,6 +214,11 @@ TRIM_HEAD = re.compile(r"^(一下|一点|一些|首|点|个|几首|些|的|吧|�
 TRIM_TAIL = re.compile(
     r"(的歌|歌曲|的音乐|音乐|歌|吧|呗|啊|呀|呢|好吗|好不好|[。！？，、；：.!?,;:~]+|\s)+$")
 
+# 「播放本地许嵩歌曲」里的「本地」是来源修饰，不是曲库内容。不剥掉就会拿
+# 「本地许嵩」去搜飞牛曲库，必然 0 条（2026-12-02 实测）。「在线/云端」同理，
+# 点名平台的那种由 _online_query 另行处理，这里只管残留在搜索词前面的。
+RE_SOURCE_PREFIX = re.compile(r"^(?:本地|在线|云端|网络上?)+")
+
 # 用户说「播放回忆」时，唤醒词后面通常带一个播放动词；自定义指令里一般不会写。
 # 匹配前先剥掉这层动词再做精确/开头比较，否则"三巨头早年歌曲"这种精确指令永远命中不了。
 PLAY_LEAD = re.compile(
@@ -552,6 +557,15 @@ class Router:
         # 保留 no_llm 的老行为：那是设备自己配了直链模型、控制台只判指令与
         # 点播，正则仍然要跑，否则点歌会全部落空。
         if not self._llm_first() or no_llm:
+            # ★ 播放控制（下一首/上一首/暂停/继续/停止/音量）是固定动作，
+            #   必须排在「播放XX = 点播」之前。否则「播放下一首」被当成歌名
+            #   《下一首》去在线搜（2026-12-02 14:14 实测播了郭子潇的《下一首》），
+            #   只说「下一首」反而正常 —— 就差「播放」两个字。
+            _ctrl = await self._builtin(intent, play=False)
+            if _ctrl:
+                self.stats["local"] += 1
+                return _ctrl
+
             # ★ 点名了平台（「用网易云音乐播放薛之谦的歌」）：本地优先，落空才走在线。
             # 必须排在自定义指令之前 —— 固定指令里的「周杰伦 / 许嵩 / 民谣」都是
             # contains 匹配，会把「网易云播放周杰伦」抢走、直接按本地文件夹放，
@@ -1051,7 +1065,7 @@ class Router:
           * 其余（真歌名、真歌手、真目录）→ 本地放
         返回 None 表示交给在线通道。
         """
-        q = (q or "").strip()
+        q = RE_SOURCE_PREFIX.sub("", (q or "").strip()).strip()
         if not q:
             return None
         try:
@@ -1060,6 +1074,12 @@ class Router:
                 mode = "shuffle"
             tracks = self.bridge.library.pick(q, mode, 30)
             if not tracks:
+                # 本地曲库 = 飞牛音乐的库（2026-12-02 用户明确）。文件索引
+                # 为空只是「还没扫到/没配目录」，不代表飞牛里没有。
+                p = self._fn_plan(q, 10)
+                if p:
+                    log.info("文件索引没有「%s」，交飞牛曲库（本地）", q)
+                    return p
                 log.info("点名在线：本地没有「%s」，转在线搜", q)
                 return None
             if self._weak_local(q, tracks):
@@ -1075,6 +1095,28 @@ class Router:
         except Exception:
             log.exception("本地优先判断失败，转在线")
             return None
+
+    def _fn_plan(self, q, limit=10):
+        """按飞牛音乐曲库播 —— 它就是这个项目的本地曲库
+
+        文件索引只是飞牛库的一份快照：装完没配 music.roots 时索引是 0 首，
+        而飞牛里许嵩 93 首、周杰伦 189 首（2026-12-02 实测）。所以索引落空
+        不等于「本地没有」，直接交给飞牛曲库，播出与归类都算「本地」。
+
+        搜索与匹配都放在 action 里异步做（打本机 8790，但仍不该卡住正在
+        推的音频流）。文案先出声，失败由 _run_plan 念 error。
+        """
+        fn = getattr(getattr(self.bridge, "player", None), "online", None)
+        if fn is None:
+            return None
+        from .llmtools import online_search_play
+
+        async def run():
+            return _quiet(await online_search_play(self.bridge, q, limit))
+
+        return Plan(True, "为你播放%s" % q, run, source="local",
+                    note="本地曲库（飞牛音乐）", owns_playback=True,
+                    detail={"query": q, "provider": "fn"})
 
     def _online_query(self, intent):
         """用户是不是明确要求去在线曲库找；是就返回干净的搜索词。
@@ -1496,8 +1538,8 @@ class Router:
         first = getattr(tracks[0], "pretty", None) or str(tracks[0])
         count = len(tracks)
         mode_name = MODE_NAMES.get(mode, "随机")
-        text = reply or (f"放上了，{first}，一共{count}首" if count > 1
-                         else f"放上了，{first}")
+        text = reply or (f"为你播放{first}，一共{count}首" if count > 1
+                         else f"为你播放{first}")
         text = _fill(text, now=first, count=count, query=query,
                      mode=mode_name)
         pl = player or self.bridge.player
@@ -1542,7 +1584,7 @@ class Router:
                 limit = int(a.get("limit") or 5)
             except (TypeError, ValueError):
                 limit = 5
-            text = reply or f"在线放{q}"
+            text = reply or f"为你播放{q}"
             detail = {"query": q, "limit": limit, "online": True}
             # 按歌手搜时会连播几首，随机模式才有意义；单曲无所谓
             m2 = mode if mode != "seq" else ""
