@@ -7,6 +7,8 @@
 """
 import asyncio
 import base64
+import gzip
+import mimetypes
 import tempfile
 import hashlib
 import json
@@ -33,6 +35,66 @@ from .session import clip_reply, ENTER_REPLY, EXIT_REPLY
 log = logging.getLogger("webui")
 
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".wav", ".ape", ".ogg", ".wma")
+
+# ---------- 静态资源：gzip + 版本化缓存 ----------
+# 页面资源总共不到 200 KB，压一遍毫秒级；按 mtime 命中，超上限整表清空。
+_GZ_CACHE = {}
+_GZ_MAX = 32
+_GZ_EXTS = (".html", ".css", ".js", ".json", ".svg", ".txt", ".map", ".ico")
+_LONG_CACHE_EXTS = (".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp",
+                    ".woff", ".woff2", ".ico")
+
+
+def _serve_static(request, path, versioned=False):
+    """带 gzip / ETag / 缓存头的静态文件响应。
+
+    原来用 add_static，既没有压缩也没有长缓存：8790 的 app.js 每次
+    70 KB 全量下载，手机上首屏明显慢一截。这里统一成和 8900 一致的
+    策略：文本类走 gzip，带 ?v= 的一律 immutable，HTML 每次回源校验。
+    """
+    if os.path.isdir(path):
+        path = os.path.join(path, "index.html")
+    if not os.path.isfile(path):
+        raise web.HTTPNotFound()
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise web.HTTPNotFound()
+
+    ext = os.path.splitext(path)[1].lower()
+    ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if ext in (".html", ".css", ".js", ".json", ".svg", ".txt", ".map"):
+        ctype += "; charset=utf-8"
+
+    etag = '"%x-%x"' % (st.st_size, int(st.st_mtime))
+    headers = {"ETag": etag, "Vary": "Accept-Encoding",
+               "Content-Type": ctype}
+    if ext == ".html":
+        headers["Cache-Control"] = "no-cache"
+    elif versioned or request.query.get("v") or ext in _LONG_CACHE_EXTS:
+        headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    else:
+        headers["Cache-Control"] = "public, max-age=3600"
+
+    if (request.headers.get("If-None-Match") or "").strip() == etag:
+        return web.Response(status=304, headers=headers)
+
+    ae = (request.headers.get("Accept-Encoding") or "").lower()
+    if ext in _GZ_EXTS and st.st_size >= 1024 and "gzip" in ae:
+        key = (st.st_mtime_ns, st.st_size)
+        hit = _GZ_CACHE.get(path)
+        body = hit[1] if hit and hit[0] == key else None
+        if body is None:
+            with open(path, "rb") as f:
+                body = gzip.compress(f.read(), 6)
+            if len(_GZ_CACHE) >= _GZ_MAX:
+                _GZ_CACHE.clear()
+            _GZ_CACHE[path] = (key, body)
+        headers["Content-Encoding"] = "gzip"
+        return web.Response(body=body, headers=headers)
+
+    return web.FileResponse(path, headers=headers)
+
 STARTED_AT = time.time()
 
 # 容器里挂进来的 OpenClaw 侧文件（配置可写，切换后端模型要改它；日志只读）
@@ -614,6 +676,9 @@ def attach(app, bridge, web_dir):
                     pass
                 return ""
             os.replace(tmp, path)
+            # 在线曲缓存原来只增不减：2026-12-09 实测 56MB / 4 首。
+            # 和切片走同一套「最近 N 个 + 总量上限」的清理。
+            _trim_clips(d, keep=8, max_bytes=512 * 1024 * 1024)
             return path
         except Exception as e:                        # noqa: BLE001
             log.warning("on 缓存失败 %s：%s", stem, str(e)[:100])
@@ -2776,11 +2841,11 @@ def attach(app, bridge, web_dir):
         c["mi"], c["openclaw"] = mi, oc
         return web.json_response({"ok": True, "config": c})
 
-    async def index(_request):
+    async def index(request):
         path = os.path.join(web_dir, "index.html")
         if not os.path.isfile(path):
             return web.Response(text="WebUI 未安装", content_type="text/plain")
-        return web.FileResponse(path)
+        return _serve_static(request, path)
 
     async def api_backend_models(_request):
         """后端真实模型清单（openclaw.json 的 models.providers）
@@ -3486,7 +3551,22 @@ def attach(app, bridge, web_dir):
     app.router.add_post("/api/schedules/run", api_schedules_run)
 
     app.router.add_get("/", index)
-    app.router.add_static("/ui/", web_dir, show_index=False)
+
+    # /ui/ 下走自定义静态：gzip + 长缓存；目录请求回 index.html，
+    # 不再因为 show_index=False 直接甩 403（原来 /ui/ 和 /ui 都是 403）。
+    async def _ui_static(request):
+        tail = request.match_info.get("tail") or ""
+        rel = tail.lstrip("/")
+        rel = os.path.normpath(rel) if rel else "index.html"
+        if rel.startswith("..") or os.path.isabs(rel):
+            raise web.HTTPNotFound()
+        return _serve_static(request, os.path.join(web_dir, rel), versioned=True)
+
+    async def _ui_root(_request):
+        raise web.HTTPFound("/ui/index.html")
+
+    app.router.add_get("/ui", _ui_root)
+    app.router.add_get("/ui/{tail:.*}", _ui_static)
 
     # 根下的静态兜底：从 "/" 打开页面时，index.html 用的是相对路径
     # （app.js、style.css、qrcode.min.js、images/…），而静态目录只挂在
@@ -3495,8 +3575,8 @@ def attach(app, bridge, web_dir):
     # 这里只补根下的这几个入口，不动 /ui/ 那条（安装包里的 hub 用的是
     # 另一份 UI 目录，走自己的路径解析）。
     def _one_file(path):
-        async def _h(_request):
-            return web.FileResponse(path)
+        async def _h(request):
+            return _serve_static(request, path)
         return _h
 
     for _n in ("app.js", "style.css", "qrcode.min.js", "mijia.html"):
@@ -3505,5 +3585,11 @@ def attach(app, bridge, web_dir):
             app.router.add_get("/" + _n, _one_file(_p))
     _img = os.path.join(web_dir, "images")
     if os.path.isdir(_img):
-        app.router.add_static("/images/", _img, show_index=False)
+        async def _img_static(request):
+            rel = (request.match_info.get("tail") or "").lstrip("/")
+            rel = os.path.normpath(rel) if rel else "index.html"
+            if rel.startswith("..") or os.path.isabs(rel):
+                raise web.HTTPNotFound()
+            return _serve_static(request, os.path.join(_img, rel))
+        app.router.add_get("/images/{tail:.*}", _img_static)
     log.info("WebUI 挂载于 / （目录 %s）", web_dir)

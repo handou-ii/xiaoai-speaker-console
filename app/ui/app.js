@@ -509,6 +509,10 @@
   };
   const XI = { timer: null, tick: null, cmds: [], actionTypes: [], editing: null,
                playing: false, artists: [], artistsOpen: false,
+               // 当前播放模式（seq/shuffle/loop），从服务端状态同步。
+               // 起播在线歌单时要把它带上，否则会写死成顺序、顺手把用户
+               // 选的随机改掉（2026-12-09 修）。
+               mode: 'seq',
                // 进度条：pos/dur 来自服务端，baseAt 是收到它的时刻，
                // 两次轮询之间靠本地时钟补差值，拖拽时用 dragPos 顶替显示值
                pos: 0, dur: 0, basePos: 0, baseAt: 0, dragPos: null, dragging: false };
@@ -528,16 +532,19 @@
     return m + ':' + String(r).padStart(2, '0');
   }
 
-  // 进度条只认「本曲第几秒 / 本曲多长」，不再拿队列序号冒充进度
+  // 进度条只认「本曲第几秒 / 本曲多长」，不再拿队列序号冒充进度。
+  // 左边走时、右边倒数，位置靠刻度与滑块表示，不用波形。
   function xiPaintProgress() {
     const bar = $('xi-bar');
     const lab = $('xi-pos');
+    const rem = $('xi-remain');
     if (!bar) return;
     const dur = XI.dur || 0;
     const sec = (XI.dragging && XI.dragPos != null) ? XI.dragPos : XI.pos;
     const ratio = dur > 0 ? Math.min(1, Math.max(0, sec / dur)) : 0;
     bar.style.width = (ratio * 100) + '%';
-    if (lab) lab.textContent = dur > 0 ? fmtClock(sec) + ' / ' + fmtClock(dur) : '—';
+    if (lab) lab.textContent = dur > 0 ? fmtClock(sec) : '—';
+    if (rem) rem.textContent = dur > 0 ? '−' + fmtClock(dur - sec) : '';
   }
 
   // 播放中每 500ms 自己往前走，不必把 /api/state 打得更密
@@ -582,9 +589,15 @@
     if (!XI.dragging) XI.pos = XI.basePos;
     xiPaintProgress();
     $('xi-mode-text').textContent = { seq: '顺序播放', shuffle: '随机播放', loop: '单曲循环' }[p.mode] || '—';
+    if (p.mode) XI.mode = p.mode;
     $('xi-qhint').textContent = p.total ? `第 ${p.index} / ${p.total} 首` : '';
     $('xi-play').innerHTML = icon(XI.playing ? I.pause : I.play, 17);
     $('xi-play').title = XI.playing ? '暂停' : '播放';
+    // 琥珀只给「正在播放」：没有曲目时主播放键退成中性
+    $('xi-play').classList.toggle('idle', !p.title);
+    // 面板标题跟着状态走，空态不写「正在播放」
+    const xiNow = $('xi-now-title');
+    if (xiNow) xiNow.textContent = p.title ? '正在播放' : '待机';
 
     document.querySelectorAll('#xi-modes button').forEach((b) => {
       b.classList.toggle('on', b.dataset.mode === p.mode);
@@ -1333,7 +1346,9 @@
     if (!rows || !rows.length) return;
     toast('推送中…');
     let d = null;
-    try { d = await xiApi('/api/online/play_batch', { tracks: rows, mode: 'seq' }); }
+    // 带上当前模式：随机时整张歌单起播就打乱，顺序时保持原序。
+    // 以前写死 seq，点歌单会顺手把用户选的「随机」改回顺序。
+    try { d = await xiApi('/api/online/play_batch', { tracks: rows, mode: XI.mode || 'seq' }); }
     catch (e) { toast('推送失败：' + e.message, true); return; }
     if (!d || !d.ok) { toast((d && d.error) || '播放失败', true); return; }
     const who = rows[0].name || '';
@@ -1607,18 +1622,21 @@
         </div>
       </div>
 
-      <div class="cols">
+      <div class="cols xa">
         <div class="col">
           <div class="panel">
             <div class="panel-head">
-              <div class="panel-title">正在播放</div>
+              <div class="panel-title" id="xi-now-title">正在播放</div>
               <div class="right"><span class="pill" id="xi-mode-text">—</span></div>
             </div>
             <div class="deck">
               <h2 class="deck-title" id="xi-title">未在播放</h2>
-              <div class="deck-sub" id="xi-sub">—</div>
+              <div class="deck-subrow">
+                <div class="deck-sub" id="xi-sub">—</div>
+                <span class="tag" id="xi-qhint"></span>
+              </div>
               <div class="progress" id="xi-track" title="拖动可跳转"><i id="xi-bar"></i></div>
-              <div class="progress-meta"><span id="xi-pos">—</span><span id="xi-qhint"></span></div>
+              <div class="progress-meta"><span id="xi-pos">—</span><span id="xi-remain"></span></div>
               <div class="transport">
                 <button class="tbtn" id="xi-prev" type="button" title="上一首">${icon(I.prev, 16)}</button>
                 <button class="tbtn main" id="xi-play" type="button" title="播放">${icon(I.play, 17)}</button>
@@ -1631,80 +1649,112 @@
                   <button type="button" data-mode="loop">循环</button>
                 </div>
               </div>
-              <div class="vol">
-                <span class="hint">音量</span>
-                <input type="range" id="xi-volume" min="0" max="100" step="1">
-                <span class="vol-num" id="xi-vol-val">—</span>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div class="panel-title">接下来</div>
+              <div class="right">
+                <span class="hint" id="xi-qcount" style="margin:0">0 首</span>
+                <button class="btn ghost small" id="xi-qrefresh" type="button">刷新</button>
               </div>
-              <div class="vol">
-                <span class="hint">播报通道</span>
-                <div class="seg" id="xi-tts-mode">
-                  <button type="button" data-tts="edge">云端合成</button>
-                  <button type="button" data-tts="xiaomi">小米原生</button>
-                </div>
-                <span style="flex:1"></span>
-                <button class="btn ghost small" id="xi-voice-test" type="button">试听</button>
-              </div>
-              <div class="vol">
-                <span class="hint">音色</span>
-                <select class="select" id="xi-voice" style="flex:1 1 auto;min-width:0;max-width:230px;width:auto"></select>
-                <span class="hint" id="xi-voice-desc" style="margin:0;flex:1"></span>
-              </div>
-              <div class="vol">
-                <span class="hint">播报音量</span>
-                <input type="range" id="xi-speak-vol" min="0" max="100" step="1">
-                <span class="vol-num" id="xi-speak-vol-val">—</span>
-              </div>
-              <div class="hint" id="xi-speak-hint" style="margin:-4px 0 10px">播报时临时把音箱抬到这个音量，说完还原；0 表示不改动音箱音量</div>
-              <div class="vol">
-                <span class="hint">有线输入</span>
-                <label class="check" style="margin:0">
-                  <input type="checkbox" id="xi-aux">
-                  <span>电脑用音频线接管音箱时打开</span>
-                </label>
-              </div>
-              <div class="hint" id="xi-aux-hint" style="margin:-4px 0 10px">打开后本机不再自动续播，播报结束也不接回音乐；整点报时这类外部打断之后不会再被抢回网络播放。</div>
-              <div class="upnext">
-                <button class="upnext-h" id="xi-queue-toggle" type="button">
-                  <span>接下来 <b id="xi-qcount">0 首</b></span>
-                  <span class="chev" id="xi-queue-chev">展开</span>
-                </button>
-                <div class="queue-box clip" id="xi-queue-box">
-                  <div class="list" id="xi-queue"></div>
-                </div>
-                <div class="queue-foot">
-                  <button class="btn ghost small" id="xi-qrefresh" type="button">刷新队列</button>
-                </div>
-              </div>
+            </div>
+            <div class="queue-list">
+              <div class="list" id="xi-queue"></div>
             </div>
           </div>
         </div>
 
         <div class="col">
           <div class="panel">
-            <div class="panel-head"><div class="panel-title">唤醒词</div></div>
-            <div class="panel-body">
-              <p class="panel-note">先说「小爱同学」，再说下面的名字，后面的内容才归本机。加几个都行，命中一个就生效。</p>
-              <label class="field"><span>名字</span><input id="xi-wake-names" placeholder="播放本地, 本地纳斯"></label>
-              <label class="field"><span>正则（可选）</span><input id="xi-wake-pats" placeholder="播(放)?本地"></label>
-              <label class="check"><input type="checkbox" id="xi-wake-bare"><span>不带唤醒词也响应自定义指令</span></label>
-              <div class="btnrow">
-                <button class="btn primary small" id="xi-wake-save" type="button">保存唤醒词</button>
-                <span class="hint" id="xi-wake-hint" style="margin:0"></span>
+            <div class="panel-head">
+              <div class="panel-title">设置</div>
+              <div class="right"><span class="pill">热更新</span></div>
+            </div>
+            <div class="panel-body set-body">
+
+              <div class="set-sec">
+                <div class="set-t">唤醒词</div>
+                <div class="snote">先说「小爱同学」，再说下面的名字，后面的内容才归本机。加几个都行，命中一个就生效。</div>
+                <div class="srow">
+                  <span class="k">名字</span>
+                  <span class="v"><input class="input sm" id="xi-wake-names" placeholder="播放本地, 本地纳斯"></span>
+                </div>
+                <div class="srow">
+                  <span class="k">正则</span>
+                  <span class="v"><input class="input sm mono" id="xi-wake-pats" placeholder="播(放)?本地"></span>
+                </div>
+                <div class="srow">
+                  <span class="k">不带唤醒词也响应</span>
+                  <span class="v"><label class="sw"><input type="checkbox" id="xi-wake-bare"></label></span>
+                </div>
+                <div class="srow-acts">
+                  <button class="btn primary small" id="xi-wake-save" type="button">保存唤醒词</button>
+                  <span class="hint" id="xi-wake-hint" style="margin:0"></span>
+                </div>
               </div>
-              <div style="border-top:1px solid var(--line);margin:14px 0 12px"></div>
-              <label class="field" style="margin-bottom:10px"><span>试一句话</span>
-                <input id="xi-route-text" placeholder="放一首周杰伦">
-              </label>
-              <div class="btnrow" style="margin-top:0">
-                <button class="btn ghost small" id="xi-route-test" type="button">看谁处理</button>
-                <button class="btn ghost small" id="xi-route-run" type="button">真跑一次</button>
-                <span class="hint" id="xi-route-out" style="margin:0"></span>
+
+              <div class="set-sec">
+                <div class="set-t">播报</div>
+                <div class="srow">
+                  <span class="k">通道</span>
+                  <span class="v">
+                    <div class="seg" id="xi-tts-mode">
+                      <button type="button" data-tts="edge">云端合成</button>
+                      <button type="button" data-tts="xiaomi">小米原生</button>
+                    </div>
+                  </span>
+                </div>
+                <div class="srow">
+                  <span class="k">音色</span>
+                  <span class="v">
+                    <select class="select sm" id="xi-voice"></select>
+                    <button class="btn ghost small" id="xi-voice-test" type="button">试听</button>
+                  </span>
+                </div>
+                <div class="snote" id="xi-voice-desc"></div>
+                <div class="srow">
+                  <span class="k">播报音量</span>
+                  <span class="v">
+                    <input type="range" id="xi-speak-vol" min="0" max="100" step="1">
+                    <span class="num" id="xi-speak-vol-val">—</span>
+                  </span>
+                </div>
+                <div class="snote" id="xi-speak-hint"></div>
               </div>
+
+              <div class="set-sec">
+                <div class="set-t">设备与输入</div>
+                <div class="srow">
+                  <span class="k">音量</span>
+                  <span class="v">
+                    <input type="range" id="xi-volume" min="0" max="100" step="1">
+                    <span class="num" id="xi-vol-val">—</span>
+                  </span>
+                </div>
+                <div class="srow">
+                  <span class="k">有线输入</span>
+                  <span class="v"><label class="sw"><input type="checkbox" id="xi-aux"></label></span>
+                </div>
+                <div class="snote" id="xi-aux-hint"></div>
+              </div>
+
+              <div class="set-sec last">
+                <div class="set-t">试一句话</div>
+                <div class="srow">
+                  <span class="v grow"><input class="input sm" id="xi-route-text" placeholder="放一首周杰伦"></span>
+                </div>
+                <div class="srow-acts">
+                  <button class="btn ghost small" id="xi-route-test" type="button">看谁处理</button>
+                  <button class="btn ghost small" id="xi-route-run" type="button">真跑一次</button>
+                </div>
+                <div class="snote" id="xi-route-out"></div>
+              </div>
+
             </div>
           </div>
         </div>
-
       </div>
 
       <div class="cols">
@@ -1840,94 +1890,71 @@
         </div>
       </div>
 
-      <div class="cols">
-        <div class="col">
-          <div class="panel">
-            <div class="panel-head">
-              <div class="panel-title">音响组</div>
-              <div class="right">
-                <span class="pill" id="grp-count">—</span>
-                <button class="btn quiet small" id="grp-new" type="button">+ 新建组</button>
-              </div>
+      <div class="cols xa2">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">音箱组</div>
+            <div class="right">
+              <span class="pill" id="grp-count">—</span>
+              <button class="btn quiet small" id="grp-new" type="button">+ 新建组</button>
             </div>
-            <div class="panel-body">
-              <p class="panel-note">勾几台音箱存成一组，一条指令让它们一起播放。说话的那台不在组里时，音乐只到组内那几台。</p>
-              <label class="field"><span>想听什么</span><input id="grp-q" placeholder="歌名或歌手，留空就随机放"></label>
-              <div id="grp-editor" hidden></div>
-              <div class="list" id="grp-list"></div>
-            </div>
+          </div>
+          <div class="panel-body">
+            <p class="panel-note">勾几台音箱存成一组，一条指令让它们一起播放。说话的那台不在组里时，音乐只到组内那几台。型号相同的放一起效果最好，不同型号也能一起放，只是起播会差一点。</p>
+            <label class="field"><span>想听什么</span><input id="grp-q" placeholder="歌名或歌手，留空就随机放"></label>
+            <div id="grp-editor" hidden></div>
+            <div class="list" id="grp-list"></div>
           </div>
         </div>
 
-        <div class="col">
-          <div class="panel">
-            <div class="panel-head">
-              <div class="panel-title">设备</div>
-              <div class="right"><span class="pill" id="grp-dev-count">—</span></div>
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">定时</div>
+            <div class="right">
+              <span class="pill" id="sd-count">—</span>
+              <button class="btn quiet small" id="sd-new" type="button">+ 新建</button>
             </div>
-            <div class="panel-body">
-              <p class="panel-note">监听列表里的音箱。型号相同的放一起效果最好，不同型号也能一起放，只是起播会差一点。</p>
-              <div class="list" id="grp-dev-list"></div>
-            </div>
+          </div>
+          <div class="panel-body">
+            <p class="panel-note">到点自己动：放歌、停止播放、跑场景、说一句话。也可以直接对音箱说「每天七点放每日推荐」。</p>
+            <div id="sd-editor" hidden></div>
+            <div class="list" id="sd-list"></div>
           </div>
         </div>
       </div>
 
-      <div class="cols">
-        <div class="col">
-          <div class="panel">
-            <div class="panel-head">
-              <div class="panel-title">最近播放</div>
-              <div class="right">
-                <span class="pill" id="pl-count">—</span>
-                <button class="btn quiet small" id="pl-clear" type="button">清空</button>
-              </div>
+      <div class="cols xa2">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">最近播放</div>
+            <div class="right">
+              <span class="pill" id="pl-count">—</span>
+              <button class="btn quiet small" id="pl-clear" type="button">清空</button>
             </div>
-            <div class="panel-body">
-              <p class="panel-note">这台音箱最近放过的歌，点一行就重放；本地与在线都在这里。</p>
-              <div class="list tall" id="pl-list"></div>
-            </div>
+          </div>
+          <div class="panel-body">
+            <p class="panel-note">这台音箱最近放过的歌，点一行就重放；本地与在线都在这里。</p>
+            <div class="list tall" id="pl-list"></div>
           </div>
         </div>
 
-        <div class="col">
-          <div class="panel">
-            <div class="panel-head">
-              <div class="panel-title">定时</div>
-              <div class="right">
-                <span class="pill" id="sd-count">—</span>
-                <button class="btn quiet small" id="sd-new" type="button">+ 新建</button>
-              </div>
-            </div>
-            <div class="panel-body">
-              <p class="panel-note">到点自己动：放歌、停止播放、跑场景、说一句话。也可以直接对音箱说「每天七点放每日推荐」。</p>
-              <div id="sd-editor" hidden></div>
-              <div class="list" id="sd-list"></div>
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">快捷指令</div>
+            <div class="right">
+              <span class="pill" id="xi-sc-count">—</span>
+              <button class="btn quiet small" id="xi-sc-open" type="button">完整说明</button>
             </div>
           </div>
-        </div>
-      </div>
-
-      <div class="cols" style="grid-template-columns:minmax(0,1fr)">
-        <div class="col">
-      <div class="panel">
-        <div class="panel-head">
-          <div class="panel-title">快捷指令</div>
-          <div class="right">
-            <span class="pill" id="xi-sc-count">—</span>
-            <button class="btn quiet small" id="xi-sc-open" type="button">完整说明</button>
+          <div class="panel-body">
+            <div class="sc-bar">
+              <span class="sc-k">URL</span>
+              <code id="xi-sc-base">—</code>
+              <button class="btn ghost small" id="xi-sc-copy" type="button">复制</button>
+            </div>
+            <div class="sc-list" id="xi-sc-list"></div>
+            <p class="sc-foot">复制整条链接填进手机快捷指令即可，播控与固定指令同一写法。iOS 用 POST，安卓用 GET，手机与 NAS 需同一 Wi-Fi。</p>
           </div>
-        </div>
-        <div class="panel-body">
-          <div class="sc-bar">
-            <span class="sc-k">URL</span>
-            <code id="xi-sc-base">—</code>
-            <button class="btn ghost small" id="xi-sc-copy" type="button">复制</button>
-          </div>
-          <div class="sc-list" id="xi-sc-list"></div>
-          <p class="sc-foot">复制整条链接填进手机快捷指令即可，播控与固定指令同一写法。iOS 用 POST，安卓用 GET，手机与 NAS 需同一 Wi-Fi。</p>
-        </div>
-      </div>
         </div>
       </div>`;
     xiBind();
@@ -2214,7 +2241,7 @@
 
     // 最近播放：点一行 / 点按钮都走同一个委托
     if ($('pl-list')) $('pl-list').onclick = plAct;
-    // 音响组：列表与编辑器两块 DOM 共用同一个委托
+    // 音箱组：列表与编辑器两块 DOM 共用同一个委托
     if ($('grp-list')) $('grp-list').onclick = grpAct;
     if ($('grp-editor')) $('grp-editor').onclick = grpAct;
     if ($('grp-new')) $('grp-new').onclick = () => grpEdit(null);
@@ -4109,7 +4136,7 @@
     scLoad();
   }
 
-  // ================= 音响组 =================
+  // ================= 音箱组 =================
   // 组的成员是一串设备号，页面只显示名字：型号与在线状态都从 /api/groups 一起拿，
   // 免得为了一个名字再请求一次账号接口。
   const GRP = { groups: [], devices: [], playing: null, edit: null, busy: '', syncTimer: null };

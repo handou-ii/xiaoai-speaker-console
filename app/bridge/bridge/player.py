@@ -43,6 +43,9 @@ class Player:
         self.cfg = cfg
         self.queue = []
         self.cursor = -1
+        # 开播时的原始顺序。随机模式会把 queue 打乱，切回「顺序」要靠这份
+        # 还原，否则随机过一轮之后就再也回不到歌单原序（2026-12-09 修）。
+        self._base = []
         self.timer = None
         self._hold_until = 0.0
         self.mode = (cfg.music or {}).get("mode") or "shuffle"
@@ -120,8 +123,11 @@ class Player:
         if not tracks:
             return await self._online_fallback(query, mode, limit)
         await self._start(tracks, mode)
-        return {"ok": True, "queued": len(tracks), "now": str(tracks[0]),
-                "mode": mode}
+        # 随机模式在 _start 里打乱了队列，报告的「正在播」要取真正起播的那首，
+        # 不能拿入参第一首冒充
+        first = self.queue[self.cursor] if self.queue else tracks[0]
+        return {"ok": True, "queued": len(tracks), "now": str(first),
+                "mode": mode, "index": self.cursor + 1}
 
     async def _online_fallback(self, query, mode, limit):
         """本地一首都没有时的兜底。
@@ -197,8 +203,9 @@ class Player:
         if not tracks:
             return {"ok": False, "error": "没有可播放的曲目"}
         await self._start(list(tracks), mode)
-        return {"ok": True, "queued": len(tracks), "now": str(tracks[0]),
-                "mode": mode}
+        first = self.queue[self.cursor] if self.queue else tracks[0]
+        return {"ok": True, "queued": len(tracks), "now": str(first),
+                "mode": mode, "index": self.cursor + 1}
 
     async def play_online(self, rows, mode="seq"):
         """在线歌单 / 搜索结果整批开播。
@@ -215,14 +222,12 @@ class Player:
                   for r in rows if r.get("id")]
         if not tracks:
             return {"ok": False, "error": "这批里没有可播放的曲目"}
-        # ★ 随机模式必须真打乱队列。此前只把 mode 记成 shuffle，队列顺序原样
-        # 保留，整张歌单每次起播都从第一首开始，「随机」等于没生效
-        # （2026-11-30 两次「播放周杰伦歌单」都从 Mine Mine 起播）。
-        # 本地走 music.pick，那里已经 shuffle 过；在线这条是唯一漏网的路径。
-        if mode == "shuffle" and len(tracks) > 1:
-            random.shuffle(tracks)
+        # 打乱统一交给 _start（随机模式起播即打乱队列）。这里以前自己 shuffle，
+        # 把「原始顺序」也一起打乱了，切回顺序模式时没有原序可还原
+        # （2026-12-09 修：随机只影响播放顺序，不该毁掉歌单原序）。
         await self._start(tracks, mode)
-        return {"ok": True, "queued": len(tracks), "now": str(tracks[0]),
+        first = self.queue[self.cursor] if self.queue else tracks[0]
+        return {"ok": True, "queued": len(tracks), "now": str(first),
                 "mode": mode, "online": True, "provider": provider}
 
     def engine_for(self, track):
@@ -255,14 +260,48 @@ class Player:
         return {"ok": True, "aux": self.aux, "paused_index": stopped}
 
     async def set_mode(self, mode):
-        """切换播放模式。seq=顺序（放完停）、shuffle=随机、loop=循环"""
+        """切换播放模式。seq=顺序（放完停）、shuffle=随机、loop=单曲循环
+
+        光记标志是不够的：切歌取哪一首在 next() 里判断，但队列顺序本身
+        不会因此改变，用户点完「随机」看到的「接下来」还是原序、放出来
+        也是原序。所以这里要把队列一起处理 —— 切到随机就把当前这首之后
+        的曲目打乱，切回顺序就按开播时的原序还原（2026-12-09 修）。
+        """
         if mode not in ("seq", "shuffle", "loop", "one"):
             return {"ok": False, "error": f"未知模式 {mode}"}
+        prev = self.mode
         self.mode = mode
-        log.info("播放模式 → %s", mode)
-        return {"ok": True, "mode": mode}
+        playing = 0 <= self.cursor < len(self.queue)
+        if mode == "shuffle" and prev != "shuffle" and playing:
+            # 只打乱「还没放的」：放到一半突然把已播的几首塞回队列，
+            # 「上一首」会跳回很久以前，听着像串台
+            rest = self.queue[self.cursor + 1:]
+            if len(rest) > 1:
+                random.shuffle(rest)
+                self.queue[self.cursor + 1:] = rest
+        elif mode == "seq" and prev in ("shuffle", "loop") and playing:
+            # 按原序还原，并把光标定位回正在放的这首，下一首接它后面的
+            cur = self.queue[self.cursor]
+            try:
+                idx = self._base.index(cur)
+            except ValueError:
+                idx = None
+            if idx is not None:
+                self.queue = list(self._base)
+                self.cursor = idx
+        log.info("播放模式 → %s（队列 %d 首，当前位置 %d）",
+                 mode, len(self.queue), self.cursor + 1)
+        return {"ok": True, "mode": mode, "index": self.cursor + 1,
+                "total": len(self.queue)}
 
-    async def next(self):
+    async def next(self, auto=False):
+        """切下一首。
+
+        auto=True 表示「这首自己放完了」，由计时器 / 收尾 / 看门狗触发；
+        auto=False 是用户（或模型、快捷指令）明确要求换下一首。两者在
+        单曲循环下行为相反：放完了要再来一遍，手动点下一首必须真的换歌，
+        否则按钮看着像坏了（2026-12-09 修）。
+        """
         if self.group is not None and not self._group_call:
             # 组播时「下一首」是整组的事：只切这一台，其它台还在唱上一首
             return await self.group.next("组播·切下一首")
@@ -273,9 +312,15 @@ class Player:
             self.memory.record_skip()
         self._paused = False
         self._resume_at = None
+        if auto and self.mode == "loop" and 0 <= self.cursor < len(self.queue):
+            # 单曲循环：光标不动，从头再推这一首
+            return await self._play_current(why="单曲循环")
         self.cursor += 1
         if self.cursor >= len(self.queue):
-            if self.mode in ("shuffle", "loop"):
+            if self.mode == "shuffle":
+                # 随机模式放完一轮：重新打乱整轮再来，避免第二轮还是同一顺序
+                if len(self.queue) > 1:
+                    random.shuffle(self.queue)
                 self.cursor = 0
             else:
                 return await self.stop("播完了")
@@ -405,7 +450,7 @@ class Player:
             dur = self._dur(self.queue[self.cursor]) or 0
         if dur and sec >= dur - 3:
             log.info("本曲已播完，直接下一首")
-            return await self.next()
+            return await self.next(auto=True)
         await asyncio.sleep(0.3)
         r = await self._play_current(start=sec, why="恢复播放")
         log.info("恢复播放第 %d 首 %s（从 %ds）", self.cursor + 1, reason, sec)
@@ -425,7 +470,7 @@ class Player:
             # 留 3 秒余量：拖到末尾等于切下一首，不必推一条只剩 1 秒的流
             if sec >= dur - 3:
                 log.info("进度拖到末尾，直接下一首")
-                return await self.next()
+                return await self.next(auto=True)
             sec = min(sec, dur - 3)
         was_paused = self._paused
         r = await self._play_current(start=sec, why="拖动进度")
@@ -472,7 +517,12 @@ class Player:
     # ---------- 内部 ----------
     async def _start(self, tracks, mode):
         self._cancel_timer()
-        self.queue = tracks
+        # 原始顺序单独留一份：随机模式会把 queue 打乱，切回「顺序」要按这份
+        # 还原（set_mode 里用）。随机模式的打乱也统一放在这里，起播就随机。
+        self._base = list(tracks)
+        self.queue = list(tracks)
+        if mode == "shuffle" and len(self.queue) > 1:
+            random.shuffle(self.queue)
         self.cursor = 0
         self.mode = mode
         await self._play_current(why="开新队列")
@@ -658,7 +708,12 @@ class Player:
             return await self.stop("连续 3 首在线歌曲没有可用音源")
         self.cursor += 1
         if self.cursor >= len(self.queue):
-            if self.mode in ("shuffle", "loop"):
+            # 与 next() 保持一致：随机模式重新打乱再从头，其余（含单曲循环）
+            # 都算放完停下。单曲循环碰上一首没音源的歌，继续绕回去重试没有
+            # 意义，交给上面连续 3 首的上限收尾。
+            if self.mode == "shuffle":
+                if len(self.queue) > 1:
+                    random.shuffle(self.queue)
                 self.cursor = 0
             else:
                 return await self.stop("播完了")
@@ -701,7 +756,7 @@ class Player:
     async def _auto_next(self, sec):
         try:
             await asyncio.sleep(sec)
-            await self.next()
+            await self.next(auto=True)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -932,7 +987,7 @@ class Player:
                     pos = await self._resume_offset()
                     if pos is None:
                         log.warning("第 %d 首已播完，直接下一首", self.cursor + 1)
-                        await self.next()
+                        await self.next(auto=True)
                     else:
                         # 同一首连续多次「被打断」多半不是真被打断，而是这条
                         # 流设备根本拉不到（文件已删、上游一直 404）。没有上限

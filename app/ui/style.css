@@ -31,6 +31,13 @@
   /* 纸色（主按钮） */
   --paper: #e9e1d1;
   --paper-hi: #f4ecde;
+  --paper-ink: #191713;
+
+  /* 琥珀实心底上的前景色（tokens.css 同名令牌） */
+  --on-amber: #1a1308;
+
+  /* 旧名 --accent 指向强调色（原本没有定义，落到了蓝色兜底值） */
+  --accent: var(--amber);
 
   /* 状态（只表意，压低饱和度） */
   --ok: #7cc79b;
@@ -82,7 +89,24 @@ body {
 }
 
 /* ---------------- 骨架 ---------------- */
+/* 氛围层：顶部一束琥珀暖光 + 全屏细颗粒（与 8790 同源，替代纯色平背景） */
+body::before, body::after { content: ""; position: fixed; inset: 0; pointer-events: none; }
+body::before {
+  z-index: 0;
+  background:
+    radial-gradient(52rem 26rem at 22% -8%, rgba(232, 160, 68, .08), transparent 62%),
+    radial-gradient(40rem 22rem at 96% 4%, rgba(240, 232, 218, .035), transparent 60%);
+}
+body::after {
+  z-index: 1;
+  opacity: .03;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
 .shell {
+  position: relative;
+  z-index: 1;
   display: flex;
   min-height: 100vh;
   min-height: 100dvh;
@@ -123,7 +147,19 @@ body {
   color: var(--text-3);
 }
 
-.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav { display: flex; flex-direction: column; gap: 2px; counter-reset: navi; }
+/* 导航序号 01–07：效果图里的机架编号感，用 CSS 计数器生成，不动脚本 */
+.nav-item::before {
+  counter-increment: navi;
+  content: counter(navi, decimal-leading-zero);
+  font: 10px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  opacity: .8;
+  min-width: 14px;
+  flex: none;
+}
+.nav-item.active::before { color: var(--amber); opacity: 1; }
 .nav-item {
   display: flex; align-items: center; gap: 10px;
   height: 34px;
@@ -258,7 +294,7 @@ body {
 .btn.primary {
   background: var(--paper);
   border-color: var(--paper);
-  color: #1b160e;
+  color: var(--paper-ink);
   font-weight: 500;
 }
 .btn.primary:hover { background: var(--paper-hi); border-color: var(--paper-hi); }
@@ -433,7 +469,7 @@ body {
 .rack { border: 1px solid var(--line); border-radius: var(--r-lg); overflow: hidden; background: var(--panel); }
 .rack-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) minmax(0, 2.1fr) auto;
+  grid-template-columns: 26px minmax(150px, 1fr) minmax(0, 2.1fr) auto;
   align-items: center;
   gap: 16px;
   padding: 16px 20px;
@@ -443,7 +479,12 @@ body {
 }
 .rack-row:first-child { border-top: 0; }
 .rack-row:hover { background: rgba(240, 232, 218, .02); }
-.rack-row .slot { display: none; }
+.rack-row .slot {
+  font: 10.5px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  letter-spacing: .06em;
+}
 .rack-row .id {
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
@@ -572,7 +613,7 @@ body {
 .check input:checked::after {
   content: ""; position: absolute; left: 4px; top: 1px;
   width: 3px; height: 7px;
-  border: solid #1b160e; border-width: 0 2px 2px 0;
+  border: solid var(--paper-ink); border-width: 0 2px 2px 0;
   transform: rotate(45deg);
 }
 .hint { font-size: 12px; color: var(--text-3); margin: 6px 0; line-height: 1.6; }
@@ -704,69 +745,75 @@ body {
 
 /* ---------------- 正在播放 ---------------- */
 /* 全屏唯一有颜色的地方：曲名 + 刻度尺 */
-.deck { padding: 20px 20px 18px; }
+.deck { padding: 18px 20px 16px; }
 .deck-title {
-  font-size: 26px;
+  font-size: 30px;
   font-weight: 600;
-  letter-spacing: -.3px;
-  line-height: 1.22;
-  margin: 0 0 6px;
+  letter-spacing: -.6px;
+  line-height: 1.14;
+  margin: 2px 0 0;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.deck-sub { font-size: 12.5px; color: var(--text-2); margin-bottom: 20px; }
+.deck-sub { font-size: 12.5px; color: var(--text-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 曲目信息与「第 N / M 首」同一行：编号贴右，不占额外高度 */
+.deck-subrow {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 14px;
+  margin: 5px 0 22px;
+}
 
-/* 刻度尺：每 6px 一格，走过去的变琥珀，格距不随进度拉伸 */
+/* 刻度进度条：5px 细条，每 34px 一道长刻度，走过的一段变琥珀。
+   比原来的波形安静，位置信息仍然一眼可读；格距固定，不随进度拉伸。 */
 .progress {
   position: relative;
-  height: 18px;
-  margin-bottom: 10px;
+  height: 5px;
+  margin: 0;
+  border-radius: 3px;
   cursor: pointer;
   touch-action: none;          /* 拖进度时不跟着页面滚 */
   -webkit-tap-highlight-color: transparent;
-  background-image:
-    repeating-linear-gradient(90deg, var(--tick-2) 0 1px, transparent 1px 40px),
-    repeating-linear-gradient(90deg, var(--tick) 0 1px, transparent 1px 8px);
-  background-size: 100% 16px, 100% 10px;
-  background-position: 0 100%, 0 100%;
-  background-repeat: repeat-x, repeat-x;
-  box-shadow: inset 0 -1px 0 var(--line-2);
+  background-color: var(--line-2);
+  background-image: repeating-linear-gradient(90deg, var(--tick-2) 0 1px, transparent 1px 34px);
+  background-repeat: repeat-x;
+  background-position: 0 0;
 }
 .progress i {
   display: block;
   position: relative;
   height: 100%;
   width: 0;
-  background-image:
-    repeating-linear-gradient(90deg, var(--amber-hi) 0 1px, transparent 1px 40px),
-    repeating-linear-gradient(90deg, rgba(232, 160, 68, .82) 0 1px, transparent 1px 8px);
-  background-size: 100% 16px, 100% 10px;
-  background-position: 0 100%, 0 100%;
-  background-repeat: repeat-x, repeat-x;
+  border-radius: 3px;
+  background: var(--amber);
   transition: width .32s linear;
 }
+/* 滑块是个小圆环：纸色下是浅底 + 赭石边，深色下是深底 + 琥珀边 */
 .progress i::after {
   content: "";
   position: absolute;
-  right: -1px; top: 0;
-  width: 2px; height: 100%;
-  background: var(--amber-hi);
+  right: -7px; top: 50%;
+  width: 13px; height: 13px;
+  margin-top: -6.5px;
+  border-radius: 50%;
+  background: var(--panel);
+  border: 1.6px solid var(--amber);
+  box-shadow: 0 1px 3px rgba(28, 26, 23, .18);
+  transition: box-shadow var(--t-fast) var(--ease);
 }
 /* 拖拽时去掉过渡，否则条子追不上手指 */
 .progress.drag i { transition: none; }
-.progress.drag i::after { box-shadow: 0 0 0 2px rgba(232, 160, 68, .25); }
-.progress:hover { box-shadow: inset 0 -1px 0 var(--line-3); }
+.progress.drag i::after,
+.progress:hover i::after { box-shadow: 0 0 0 3px var(--amber-soft), 0 1px 3px rgba(28, 26, 23, .18); }
 .progress-meta {
   display: flex; justify-content: space-between;
   font: 11px/1 var(--mono);
   color: var(--text-3);
-  margin-bottom: 20px;
+  margin: 9px 0 20px;
   font-variant-numeric: tabular-nums;
 }
 
-.transport { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; row-gap: 10px; }
 .tbtn {
   width: 34px; height: 34px;
   display: grid; place-items: center;
@@ -784,9 +831,12 @@ body {
   width: 46px; height: 46px;
   background: var(--amber);
   border-color: var(--amber);
-  color: #1b1206;
+  color: var(--on-amber);
 }
 .tbtn.main:hover { background: var(--amber-hi); border-color: var(--amber-hi); }
+/* 琥珀只给「正在播放」：没有曲目时主播放键退成中性 */
+.tbtn.main.idle { background: var(--panel-2); border-color: var(--line-3); color: var(--text); }
+.tbtn.main.idle:hover { background: var(--raise); border-color: var(--line-3); }
 .tbtn.stop:hover { color: var(--bad); border-color: rgba(224, 122, 108, .35); }
 
 .seg {
@@ -803,6 +853,7 @@ body {
   font: inherit; font-size: 11.5px;
   padding: 5px 11px;
   cursor: pointer;
+  white-space: nowrap;         /* 窄屏下别把「顺序」拆成两行 */
   transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
 }
 .seg button:last-child { border-right: 0; }
@@ -854,18 +905,88 @@ body {
   box-shadow: 0 0 6px rgba(124, 199, 155, .55);
 }
 
-.vol { display: flex; align-items: center; gap: 12px; }
-.vol .hint { margin: 0; flex: none; }
-/* 原生 TTS 下音色和播报音量都不生效，置灰表示"当前不起作用" */
-.vol select:disabled,
-.vol input[type=range]:disabled { opacity: .4; cursor: not-allowed; }
-.vol-num {
-  font: 11px/1 var(--mono);
-  color: var(--text-2);
-  width: 28px;
-  text-align: right;
+/* ---------------- 设置清单（小爱页右栏） ----------------
+   一行一个设置项：标签贴左、控件贴右，说明缩进到控件下面。
+   原来一列混排六个控件 + 三段落说明，音色下拉又把说明挤成竖条。 */
+.set-body { padding: 4px 0 6px; }
+.set-sec { padding: 2px 0 6px; border-bottom: 1px solid var(--line); }
+.set-sec.last { border-bottom: 0; padding-bottom: 0; }
+.set-t {
+  padding: 10px 20px 4px;
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: .09em;
+  color: var(--text-3);
+}
+.srow {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; min-height: 38px; padding: 3px 20px;
+}
+.srow .k { flex: none; font-size: 12.5px; color: var(--text-2); }
+.srow .v {
+  display: flex; align-items: center; justify-content: flex-end;
+  gap: 8px; min-width: 0;
+  flex: 1 1 auto;              /* 控件吃掉标签右边的剩余空间，不再缩到 min-width */
+}
+.srow .v.grow { flex: 1; }
+.srow .num {
+  font: 12px/1 var(--mono);
+  color: var(--text);
+  width: 26px; text-align: right;
   font-variant-numeric: tabular-nums;
 }
+.srow .input { width: auto; flex: 1; min-width: 0; font-size: 12.5px; padding: 6px 9px; }
+.srow .input.mono { font-family: var(--mono); font-size: 11.5px; }
+.srow .select {
+  width: auto; flex: 1; min-width: 0; max-width: 190px;
+  font-size: 12.5px; padding: 6px 24px 6px 9px;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-3) 50%),
+                    linear-gradient(135deg, var(--text-3) 50%, transparent 50%);
+  background-position: calc(100% - 13px) 54%, calc(100% - 8px) 54%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+.srow input[type=range] { flex: 1; max-width: 132px; }
+/* 原生 TTS 下音色和播报音量都不生效，置灰表示"当前不起作用" */
+.srow :disabled { opacity: .4; cursor: not-allowed; }
+.srow-acts {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 2px 20px 8px;
+}
+.srow-acts .btn { flex: none; }
+.snote {
+  font-size: 11.5px; line-height: 1.55;
+  color: var(--text-3);
+  padding: 0 20px 8px;
+}
+.snote:empty { display: none; }
+
+/* 开关：把原生 checkbox 画成滑块，JS 仍然只认 .checked */
+.sw { display: inline-flex; flex: none; }
+.sw input {
+  appearance: none; -webkit-appearance: none;
+  width: 34px; height: 18px; margin: 0;
+  border: 0; border-radius: 999px;
+  background: var(--bg-deep);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  cursor: pointer;
+  position: relative;
+  transition: background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+}
+/* 圆点用 --text：深色下是暖白，纸色下是墨黑，两个主题都压得住 */
+.sw input::after {
+  content: "";
+  position: absolute; top: 2px; left: 2px;
+  width: 14px; height: 14px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 1px 2px rgba(28, 26, 23, .2);
+  transition: left var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+.sw input:checked { background: var(--amber); box-shadow: none; }
+.sw input:checked::after { left: 18px; background: var(--on-amber); }
+.sw input:disabled { opacity: .45; cursor: not-allowed; }
 input[type=range] {
   -webkit-appearance: none; appearance: none;
   flex: 1; min-width: 60px;
@@ -893,27 +1014,25 @@ input[type=range]::-moz-range-thumb {
   background: var(--amber); border: 0;
 }
 
-/* 接下来播放（队列并进播放器卡，默认收起四行） */
-.upnext { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
-.upnext-h {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 0;
-  margin: 0 0 8px;
-  background: transparent;
-  border: 0;
-  font: 11.5px/1 var(--sans);
+/* 接下来播放：独立一张卡，不再折叠 —— 折叠后只剩四行，等于白留一个开关 */
+.queue-list { padding: 8px 12px 12px; }
+.queue-list .list { max-height: 392px; }
+/* 「第 N / M 首」：跟曲目序号同一套筹码字，贴在曲目信息行右侧 */
+.tag {
+  flex: none;
+  font: 10.5px/1 var(--mono);
   color: var(--text-3);
-  cursor: pointer;
+  padding: 4px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-.upnext-h b { color: var(--text-2); font-weight: 500; }
-.upnext-h .chev { margin-left: auto; color: var(--text-3); font-size: 11px; }
-.upnext .row { font-size: 12px; }
-.queue-box { overflow: hidden; transition: max-height .18s ease; }
-.queue-box.clip { max-height: 132px; }
-.queue-foot { margin-top: 6px; text-align: right; }
+.tag:empty { display: none; }
+/* 小爱页两列比例：让播放器比设置宽，设置行的标签才不至于把控件挤没 */
+.cols.xa { grid-template-columns: minmax(0, 1.62fr) minmax(0, 1fr); gap: 0 18px; }
+/* 下半页两排、每排左右并排：音箱组 + 定时 / 最近播放 + 快捷指令 */
+.cols.xa2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 18px; }
 
 /* 搜索卡：本地 / 网易云 共用的顶部工具条 */
 .sp-bar {
@@ -1047,6 +1166,7 @@ input[type=range]::-moz-range-thumb {
 /* ---------------- 窄屏 ---------------- */
 @media (max-width: 1120px) {
   .cols { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .cols.xa { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
 }
 
 @media (max-width: 980px) {
@@ -1056,11 +1176,13 @@ input[type=range]::-moz-range-thumb {
   .kpi:nth-child(-n+2) { border-bottom: 1px solid var(--line); margin-bottom: 16px; }
   .chain { grid-template-columns: 1fr 24px 1fr 24px 1fr; }
   .chain .node:nth-child(7), .chain .link:nth-child(6) { display: none; }
-  .rack-row { grid-template-columns: minmax(140px, 1fr) minmax(0, 1.6fr) auto; gap: 12px; }
+  .rack-row { grid-template-columns: 26px minmax(140px, 1fr) minmax(0, 1.6fr) auto; gap: 12px; }
 }
 
 @media (max-width: 900px) {
   .cols { grid-template-columns: minmax(0, 1fr); }
+  .cols.xa { grid-template-columns: minmax(0, 1fr); }
+  .cols.xa2 { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 860px) {
@@ -1077,6 +1199,7 @@ input[type=range]::-moz-range-thumb {
   .nav { flex-direction: row; flex: 1; gap: 2px; overflow-x: auto; }
   .nav-item { padding: 0 9px; white-space: nowrap; }
   .nav-item .led { display: none; }
+  .nav-item::before { display: none; }
   .rail-foot { display: none; }
   .topbar { padding: 12px 16px; position: static; flex-wrap: wrap; gap: 8px; }
   .view { padding: 16px 16px 40px; }
@@ -1092,6 +1215,7 @@ input[type=range]::-moz-range-thumb {
     row-gap: 12px;
     padding: 14px 16px;
   }
+  .rack-row .slot { display: none; }
   .rack-row .id { grid-area: id; }
   .rack-row .stats { grid-area: stats; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rack-row .go { grid-area: go; }
@@ -1103,14 +1227,19 @@ input[type=range]::-moz-range-thumb {
 @media (max-width: 520px) {
   .brand-text { display: none; }
   .brand { padding: 0; }
-  .nav-item { padding: 0 8px; font-size: 12.5px; }
+  /* 7 个导航项在 390 宽放不下一行，末项会被裁掉。这里改成可换行：
+     宁可多占一行，也不要留一个看不到的入口。 */
+  .rail { flex-wrap: wrap; row-gap: 6px; }
+  .nav { flex-wrap: wrap; overflow-x: visible; row-gap: 4px; }
+  .nav-item { flex: 0 0 auto; padding: 0 8px; font-size: 12.5px; }
   .chip { padding: 2px 7px; font-size: 11px; }
   .kpis { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .kpi { padding-right: 12px; }
   .kpi + .kpi { padding-left: 12px; }
   .kpi-value { font-size: 20px; }
   .qr-wrap { flex-direction: column; align-items: flex-start; }
-  .tb-right { width: 100%; gap: 12px; }
+  /* 窄屏顶栏那排东西本来就超出一个刷新键，允许换行，别横向滚 */
+  .tb-right { width: 100%; gap: 10px; flex-wrap: wrap; row-gap: 8px; }
   .tb-right .icon-btn { margin-left: auto; }
   .facts { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1126,7 +1255,7 @@ input[type=range]::-moz-range-thumb {
 .btn.upd { gap: 5px; font-size: 11.5px; padding: 4px 9px; color: var(--text-2); }
 .btn.upd:hover { color: var(--text); }
 .btn.upd.hot {
-  color: #1b160e;
+  color: var(--on-amber);
   background: var(--amber);
   border-color: var(--amber);
 }
@@ -1342,7 +1471,7 @@ input[type=range]::-moz-range-thumb {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .pl-tag {
-  font-size: 10px; font-weight: 500; color: var(--accent, #4b8bf5);
+  font-size: 10px; font-weight: 500; color: var(--accent);
   border: 1px solid currentColor; border-radius: 4px;
   padding: 0 4px; margin-left: 6px; vertical-align: 1px;
 }
@@ -1377,11 +1506,11 @@ input[type=range]::-moz-range-thumb {
   display: flex; align-items: center; gap: 12px; padding: 10px 12px;
   background: var(--bg-deep); border: 1px solid var(--line); border-radius: 10px;
 }
-.grp-item.on { border-color: var(--accent, #4b8bf5); }
+.grp-item.on { border-color: var(--accent); }
 .grp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .grp-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
 .grp-tag {
-  font-size: 10px; font-weight: 500; color: var(--accent, #4b8bf5);
+  font-size: 10px; font-weight: 500; color: var(--accent);
   border: 1px solid currentColor; border-radius: 4px;
   padding: 0 4px; margin-left: 6px; vertical-align: 1px;
 }
@@ -1408,7 +1537,7 @@ input[type=range]::-moz-range-thumb {
   display: flex; align-items: center; gap: 8px; font-size: 12.5px;
   color: var(--text-2); padding: 4px 6px; border-radius: 6px; cursor: pointer;
 }
-.grp-pick-row:hover { background: var(--bg-soft, rgba(127,127,127,.08)); }
+.grp-pick-row:hover { background: rgba(240, 232, 218, .04); }
 .grp-pick-row em { font-style: normal; font-size: 11px; color: var(--text-3); margin-left: auto; }
 @media (max-width: 720px) {
   .grp-item { flex-wrap: wrap; }
@@ -1538,3 +1667,79 @@ body.mj-lock { overflow: hidden; }
   .mj-room-body { grid-template-columns: 1fr; }
   .mj-row label { width: 80px; }
 }
+
+
+/* ============================================================
+   纸色主题（日间）：与 ui_preview/tokens.css 的 [data-theme="paper"] 同源。
+   只换令牌，结构不动；琥珀仍是唯一强调色，只是压成赭石 #b06a12。
+   写死的暗色（顶栏底、阴影、白色叠色）在这里按主题换掉。
+   ============================================================ */
+[data-theme="paper"] {
+  --bg-deep: #e3dccf;
+  --bg: #e8e2d6;
+  --panel: #f1ece2;
+  --panel-2: #f7f3ea;
+  --raise: #ebe4d6;
+  --line: rgba(28, 26, 23, .08);
+  --line-2: rgba(28, 26, 23, .14);
+  --line-3: rgba(28, 26, 23, .24);
+  --text: #1c1a17;
+  --text-2: #5b544a;
+  --text-3: #6b6357;
+  --amber: #b06a12;
+  --amber-hi: #8f550d;
+  --amber-dim: #d8b98a;
+  --amber-soft: rgba(176, 106, 18, .10);
+  --amber-glow: rgba(176, 106, 18, .22);
+  --on-amber: #fdf7ec;
+  --paper: #1c1a17;
+  --paper-hi: #322e28;
+  --paper-ink: #f1ece2;
+  --ok: #2f7d55;
+  --bad: #b2402f;
+  --idle: #9a9184;
+  --tick: rgba(28, 26, 23, .16);
+  --tick-2: rgba(28, 26, 23, .32);
+  color-scheme: light;
+}
+[data-theme="paper"] ::selection { background: rgba(176, 106, 18, .18); }
+[data-theme="paper"] * { scrollbar-color: #c9bfab transparent; }
+[data-theme="paper"] *::-webkit-scrollbar-thumb { background: #c9bfab; }
+[data-theme="paper"] *::-webkit-scrollbar-thumb:hover { background: #b6ab95; }
+[data-theme="paper"] .field input::placeholder,
+[data-theme="paper"] .field textarea::placeholder { color: #9a9184; }
+[data-theme="paper"] .topbar { background: rgba(232, 226, 214, .94); }
+
+/* 悬停叠色：深色下是白 3–6%，纸色下换成墨 3–6% */
+[data-theme="paper"] .btn:hover,
+[data-theme="paper"] .btn.quiet:hover,
+[data-theme="paper"] .nav-item:hover { background: rgba(28, 26, 23, .05); }
+[data-theme="paper"] .rack-row:hover { background: rgba(28, 26, 23, .03); }
+[data-theme="paper"] .row:hover,
+[data-theme="paper"] .dev:hover { background: rgba(28, 26, 23, .04); }
+[data-theme="paper"] .row .ops button:hover { background: rgba(28, 26, 23, .06); }
+[data-theme="paper"] .rack-row .go:hover { background: var(--bg-deep); }
+
+/* 主播放键：纸色下用实心赭石，不用深→浅的渐变 */
+[data-theme="paper"] .tbtn.main { background: linear-gradient(180deg, #c1761a, #a45f0e); }
+
+/* 阴影：深色下是纯黑 50%，纸色下换成墨 16% 上下，别压出脏边 */
+[data-theme="paper"] .toast { box-shadow: 0 14px 34px rgba(28, 26, 23, .16); }
+[data-theme="paper"] .dlg { box-shadow: 0 24px 60px rgba(28, 26, 23, .18); }
+[data-theme="paper"] .mj-card.dragging { box-shadow: 0 20px 48px rgba(28, 26, 23, .16); }
+[data-theme="paper"] .mj-sheet { box-shadow: 0 24px 64px rgba(28, 26, 23, .16); }
+[data-theme="paper"] .mask { background: rgba(28, 26, 23, .34); }
+[data-theme="paper"] .mj-mask { background: rgba(28, 26, 23, .34); }
+
+/* 氛围层反向：纸色下用暖赭光 + 墨色颗粒 */
+[data-theme="paper"] body::before {
+  background:
+    radial-gradient(52rem 26rem at 22% -8%, rgba(176, 106, 18, .10), transparent 62%),
+    radial-gradient(40rem 22rem at 96% 4%, rgba(28, 26, 23, .04), transparent 60%);
+}
+[data-theme="paper"] body::after { opacity: .05; mix-blend-mode: multiply; }
+
+/* 主题切换键的两个图标：深色显示月亮，纸色显示太阳 */
+.ico-sun { display: none; }
+[data-theme="paper"] .ico-sun { display: block; }
+[data-theme="paper"] .ico-moon { display: none; }

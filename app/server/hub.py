@@ -8,6 +8,7 @@
   2. 反向代理到本机各应用端口，前端因此不用处理跨域
   3. 探测应用是否在线
 """
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -28,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import (parse_qs, parse_qsl, quote, unquote, urlparse,
                           urlsplit)
 
-VERSION = "1.6.0"
+VERSION = "1.6.10"
 
 PORT = int(os.environ.get("HUB_PORT") or 8900)
 # 桌面 iframe 走平台网关时挂在 /app/xiaoai-console/ 前缀下；直连端口则挂在 /
@@ -168,6 +169,138 @@ _FN_ALIVE = ("t.audio_file_id in (select id from audio_file "
              "where coalesce(is_physical_file_deleted, 0) = 0)")
 
 
+_PL_CNT = {}                 # guid -> [取到时间, 真实曲目数]
+_PL_CNT_LOCK = threading.Lock()
+_PL_CNT_LOADED = [False]
+_PL_CNT_TTL = 900.0          # 秒；歌单内容变化不频繁，15 分钟内复用
+_PL_REF = [False]            # 后台补数是否在跑
+
+
+def _pl_cnt_file():
+    return os.path.join(DATA_DIR, "fn_playlist_count.json")
+
+
+def _pl_cnt_load():
+    """把上次算好的计数读进来，重启后不用再逐个问飞牛"""
+    if _PL_CNT_LOADED[0]:
+        return
+    _PL_CNT_LOADED[0] = True
+    try:
+        with open(_pl_cnt_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if isinstance(v, list) and len(v) == 2:
+                    _PL_CNT[str(k)] = [float(v[0]), int(v[1] or 0)]
+    except Exception:                              # noqa: BLE001
+        pass
+
+
+def _pl_cnt_save():
+    with _PL_CNT_LOCK:
+        data = dict(_PL_CNT)
+    tmp = _pl_cnt_file() + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(tmp), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, _pl_cnt_file())
+    except Exception as e:                         # noqa: BLE001
+        log("保存歌单计数失败: %s" % e)
+
+
+def _fn_playlist_total(guid):
+    """歌单真实曲目数：详情接口的 data.total
+
+    飞牛的 /playlist/list 里 trackCount 是旧值（2026-12-03 实测「主线回忆」
+    报 62，详情接口 total 是 117；「支线回忆」115 对 144），界面直接显示
+    这个数就会和飞牛自己的界面不一致，所以以详情接口为准。
+    """
+    try:
+        st, _ct, body = _fn_get(
+            FN_API + "/track/playlist-detail/list?playlistGuid="
+            + quote(str(guid or ""), safe="") + "&page=1", timeout=20)
+        if st != 200:
+            return None
+        d = json.loads(body.decode("utf-8", "replace") or "{}")
+        return int((d.get("data") or {}).get("total") or 0)
+    except Exception:                              # noqa: BLE001
+        return None
+
+
+def _pl_cnt_apply(items):
+    """先用缓存替换 trackCount，过期的交给后台补，请求本身不等飞牛"""
+    _pl_cnt_load()
+    now = time.time()
+    stale = []
+    for p in items:
+        gid = str(p.get("guid") or "")
+        with _PL_CNT_LOCK:
+            hit = _PL_CNT.get(gid)
+        if hit and hit[1]:
+            p["trackCount"] = hit[1]
+        if not hit or now - hit[0] >= _PL_CNT_TTL:
+            stale.append(gid)
+    if stale:
+        _pl_cnt_refresh(stale)
+
+
+def _pl_cnt_refresh(guids):
+    """后台逐个补数
+
+    飞牛对 Online 歌单的详情是串行算出来的（35 个歌单约 12 秒，并发无收益），
+    所以放一个线程按顺序跑，算一个存一个；不占请求线程。
+    """
+    guids = [g for g in (guids or []) if g]
+    if not guids:
+        return
+    with _PL_CNT_LOCK:
+        if _PL_REF[0]:
+            return
+        _PL_REF[0] = True
+
+    def run():
+        try:
+            for gid in guids:
+                total = _fn_playlist_total(gid)
+                if total is None:
+                    continue
+                with _PL_CNT_LOCK:
+                    _PL_CNT[gid] = [time.time(), total]
+                _pl_cnt_save()
+        finally:
+            with _PL_CNT_LOCK:
+                _PL_REF[0] = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _pl_cnt_warm():
+    """启动预热：先拿歌单列表，把过期或缺的计数丢给后台补"""
+    _pl_cnt_load()
+    try:
+        st, _ct, body = _fn_get(FN_API + "/playlist/list", timeout=20)
+        if st != 200:
+            return
+        d = json.loads(body.decode("utf-8", "replace") or "{}")
+        rows = ((d.get("data") or {}).get("list")) or []
+    except Exception as e:                         # noqa: BLE001
+        log("预热歌单计数失败: %s" % e)
+        return
+    now = time.time()
+    stale = []
+    for p in rows:
+        gid = str(p.get("guid") or "")
+        if not gid.startswith("online:"):
+            continue
+        with _PL_CNT_LOCK:
+            hit = _PL_CNT.get(gid)
+        if not hit or now - hit[0] >= _PL_CNT_TTL:
+            stale.append(gid)
+    log("歌单计数预热：%d 个待补" % len(stale))
+    _pl_cnt_refresh(stale)
+
+
 def _fn_virtual_tracks(pid):
     """虚拟歌单的曲目（每日推荐、音源扩展生成的网络歌单）
 
@@ -175,31 +308,52 @@ def _fn_virtual_tracks(pid):
     所以查库只能拿到空。飞牛前端用的是 /track/playlist-detail/list，
     这里照抄同一条路；返回的 audioSpec 里带真实时长（毫秒），
     取它比按文件大小估算准确。
+
+    该接口固定每页 50 条，pageSize / limit 都不生效，只认 page
+    （2026-12-03 实测 page=1/2/3 分别是 50/50/17，total=117）。
+    只取第一页会让 117 首的歌单只剩 50 首，所以按 page 翻到 total 为止。
     """
-    st, _ct, body = _fn_get(
-        FN_API + "/track/playlist-detail/list?playlistGuid=" + quote(pid, safe=""))
-    if st != 200:
-        raise RuntimeError("飞牛返回 HTTP %s" % st)
-    d = json.loads(body.decode("utf-8", "replace") or "{}")
-    rows = ((d.get("data") or {}).get("list") or [])
     out = []
-    for it in rows:
-        spec = it.get("audioSpec") or {}
+    total = 0
+    page = 1
+    while page <= 60:              # 60 页 × 50 = 3000 首，防接口异常时空转
+        st, _ct, body = _fn_get(
+            FN_API + "/track/playlist-detail/list?playlistGuid="
+            + quote(pid, safe="") + "&page=%d" % page)
+        if st != 200:
+            raise RuntimeError("飞牛返回 HTTP %s" % st)
+        d = json.loads(body.decode("utf-8", "replace") or "{}")
+        data = d.get("data") or {}
+        rows = data.get("list") or []
+        if not rows:
+            break
+        for it in rows:
+            spec = it.get("audioSpec") or {}
+            try:
+                sec = int(round((spec.get("duration") or 0) / 1000.0))
+            except (TypeError, ValueError):
+                sec = 0
+            names = [a.get("name") for a in (it.get("artists") or []) if a.get("name")]
+            album = (it.get("album") or {}).get("name") or it.get("albumName") or ""
+            out.append({
+                "id": str(it.get("guid") or it.get("id") or ""),
+                "name": it.get("title") or it.get("name") or "未知曲目",
+                "artist": "/".join(names) or it.get("artist") or "未知歌手",
+                "album": album,
+                "duration": sec,
+                "provider": "fn",
+                "online": False,
+            })
         try:
-            sec = int(round((spec.get("duration") or 0) / 1000.0))
+            total = int(data.get("total") or 0)
         except (TypeError, ValueError):
-            sec = 0
-        names = [a.get("name") for a in (it.get("artists") or []) if a.get("name")]
-        album = (it.get("album") or {}).get("name") or it.get("albumName") or ""
-        out.append({
-            "id": str(it.get("guid") or it.get("id") or ""),
-            "name": it.get("title") or it.get("name") or "未知曲目",
-            "artist": "/".join(names) or it.get("artist") or "未知歌手",
-            "album": album,
-            "duration": sec,
-            "provider": "fn",
-            "online": False,
-        })
+            total = 0
+        if total and len(out) >= total:
+            break
+        if len(rows) < 50:         # 最后一页不满 50 条
+            break
+        page += 1
+    log("飞牛歌单 %s 取到 %d 首（total=%d，%d 页）" % (pid, len(out), total, page))
     return out
 
 
@@ -1205,7 +1359,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store" if ctype.startswith("application/json") else "public, max-age=60")
+        if not extra or "Cache-Control" not in extra:
+            self.send_header("Cache-Control",
+                             "no-store" if ctype.startswith("application/json")
+                             else "public, max-age=60")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1353,6 +1510,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "tracks": _fn_db_tracks(pid)})
             except Exception as e:
                 return self._json(500, {"ok": False, "error": str(e)[:120]})
+        if path == "/playlist/list":
+            return self._fn_playlist_list(query)
         target = path + ("?" + query if query else "")
         try:
             st, ct, body = _fn_get(FN_API + target)
@@ -1360,6 +1519,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {"ok": False,
                                     "error": "连不上飞牛音乐：%s" % type(e).__name__})
         return self._send(st, body, ct or "application/json; charset=utf-8")
+
+    def _fn_playlist_list(self, query):
+        """歌单列表：把 trackCount 校正成详情接口的 total
+
+        控制台界面直接显示这个字段，飞牛的旧值会让「主线回忆」显示 62 首
+        而实际有 117 首。只对 online: 开头的在线歌单校正，本地歌单的
+        trackCount 是飞牛自己数出来的、准确。
+        """
+        target = "/playlist/list" + (("?" + query) if query else "")
+        try:
+            st, ct, body = _fn_get(FN_API + target)
+        except Exception as e:                     # noqa: BLE001
+            return self._json(502, {"ok": False,
+                                    "error": "连不上飞牛音乐：%s" % type(e).__name__})
+        if st != 200:
+            return self._send(st, body, ct or "application/json; charset=utf-8")
+        try:
+            d = json.loads(body.decode("utf-8", "replace") or "{}")
+            rows = ((d.get("data") or {}).get("list")) or []
+        except Exception:                          # noqa: BLE001
+            return self._send(st, body, ct or "application/json; charset=utf-8")
+        online = [p for p in rows
+                  if isinstance(p, dict)
+                  and str(p.get("guid") or "").startswith("online:")]
+        if online:
+            _pl_cnt_apply(online)
+        return self._send(200, json.dumps(d, ensure_ascii=False).encode("utf-8"),
+                          "application/json; charset=utf-8")
 
     def _fn_path(self, query):
         q = dict(parse_qsl(query))
@@ -1427,6 +1614,15 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
     # ---------- 静态 ----------
+    # 压缩缓存：{绝对路径: ((mtime_ns, size), 原文, gzip 后的字节)}
+    # 页面文件总量不到 300 KB，全量压一遍不到 10ms，按 mtime 命中即可，
+    # 不做额外失效逻辑；超过上限直接清空重来。
+    _GZ = {}
+    _GZ_MAX = 32
+    GZ_EXTS = (".html", ".css", ".js", ".json", ".svg", ".txt", ".map", ".ico")
+    LONG_CACHE_EXTS = (".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp",
+                       ".woff", ".woff2", ".ico")
+
     def _static(self, path):
         rel = unquote(path).lstrip("/")
         if rel in ("", "/"):
@@ -1438,10 +1634,60 @@ class Handler(BaseHTTPRequestHandler):
         full = os.path.join(UI_DIR, rel)
         if not os.path.isfile(full):
             return self._json(404, {"ok": False, "error": "not found", "path": rel})
+
         ext = os.path.splitext(full)[1].lower()
-        with open(full, "rb") as f:
-            data = f.read()
-        return self._send(200, data, MIME.get(ext, "application/octet-stream"))
+        ctype = MIME.get(ext, "application/octet-stream")
+        try:
+            st = os.stat(full)
+        except OSError:
+            return self._json(404, {"ok": False, "error": "not found", "path": rel})
+
+        etag = '"%x-%x"' % (st.st_size, int(st.st_mtime))
+
+        # 版本化资源（index.html 里带 ?v=）一年不变；HTML 每次回源校验
+        q = parse_qs(urlparse(self.path).query)
+        if ext == ".html":
+            cache = "no-cache"
+        elif q.get("v") or ext in self.LONG_CACHE_EXTS:
+            cache = "public, max-age=31536000, immutable"
+        else:
+            cache = "public, max-age=3600"
+
+        if (self.headers.get("If-None-Match") or "").strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
+
+        body = None
+        enc = None
+        ae = (self.headers.get("Accept-Encoding") or "").lower()
+        if ext in self.GZ_EXTS and st.st_size >= 1024 and "gzip" in ae:
+            key = (st.st_mtime_ns, st.st_size)
+            hit = self._GZ.get(full)
+            if hit and hit[0] == key:
+                body, raw_len = hit[2], hit[1]
+            else:
+                with open(full, "rb") as f:
+                    raw = f.read()
+                body = gzip.compress(raw, 6)
+                raw_len = len(raw)
+                if len(self._GZ) >= self._GZ_MAX:
+                    self._GZ.clear()
+                self._GZ[full] = (key, raw_len, body)
+            enc = "gzip"
+
+        if body is None:
+            with open(full, "rb") as f:
+                body = f.read()
+
+        extra = {"ETag": etag, "Vary": "Accept-Encoding", "Cache-Control": cache}
+        if enc:
+            extra["Content-Encoding"] = enc
+        # _send 会按 len(body) 写 Content-Length，压缩后长度自然是对的；
+        # 但 RANGE 请求（音频等）走不到这里，不受影响。
+        return self._send(200, body, ctype, extra)
 
     # ---------- 路由 ----------
     def handle_one_request(self):
@@ -1638,6 +1884,11 @@ def main():
         _reconcile_state()
     except Exception as e:
         log("收敛升级状态失败: %s" % e)
+
+    try:
+        _pl_cnt_warm()
+    except Exception as e:                         # noqa: BLE001
+        log("预热歌单计数异常: %s" % e)
 
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     httpd.daemon_threads = True

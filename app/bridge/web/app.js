@@ -150,6 +150,9 @@
     $('ico-pause').style.display = p.playing ? '' : 'none';
     $('ico-play').style.display = p.playing ? 'none' : '';
 
+    // 琥珀只给「正在播放」：没有曲目时主播放键退成中性
+    $('btn-playpause').classList.toggle('idle', !p.title);
+
     if (d.device.volume != null && document.activeElement !== $('volume')) {
       $('volume').value = d.device.volume;
       $('volume-val').textContent = d.device.volume;

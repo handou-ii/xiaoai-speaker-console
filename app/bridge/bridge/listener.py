@@ -43,6 +43,7 @@ class ConversationListener:
         self._running = False
         self.auth_failed = False       # 给 WebUI 显示"需要重新扫码"
         self._fail = 0                 # 连续失败次数
+        self._auth_hits = 0            # 连续 401/403 次数（只用于控制日志与提示）
 
     def _url(self):
         return LATEST_ASK_API.format(
@@ -57,7 +58,11 @@ class ConversationListener:
             self._url(), cookies=cookies, timeout=10
         ) as r:
             if r.status in (401, 403):
-                log.warning("401/403，尝试重新登录")
+                self._auth_hits += 1
+                # 每次 401 都打一条会把日志刷成噪声（2026-12-09 实测 10 连发，
+                # 每 20 秒一条），只在首次与每 10 次时提示。
+                if self._auth_hits == 1 or self._auth_hits % 10 == 0:
+                    log.warning("401/403（连续第 %d 次），尝试重新登录", self._auth_hits)
                 await self.auth.ensure_login()
                 raise AuthError(f"HTTP {r.status}")
             if r.status != 200:
@@ -119,25 +124,31 @@ class ConversationListener:
                 if self._fail:
                     log.info("轮询恢复（此前连续失败 %d 次）", self._fail)
                     self._fail = 0
+                    self._auth_hits = 0
                     self.auth_failed = False
             except asyncio.CancelledError:
                 self._running = False
                 raise
             except AuthError as e:
-                # 登录态失效：指数退避，别每 0.6 秒撞一次小米
+                # 登录态失效：指数退避，别每 0.6 秒撞一次小米。
+                # 原来的写法把指数卡在 min(_fail, 6)，delay 上限实际只有
+                # 19.2 秒（0.3 × 64），退避形同虚设 —— 2026-12-09 实测
+                # 17:12–17:15 每 20 秒重登一次、连撞 10 次。改成按次数翻倍、
+                # 上限 5 分钟，给小米侧留出解除限流的时间。
                 self._fail += 1
                 self.auth_failed = True
-                delay = min(60.0, max(2.0, self.poll_sec * (2 ** min(self._fail, 6))))
+                delay = min(300.0, max(2.0, 2.0 * (2 ** min(self._fail, 8))))
                 if self._fail == 1:
-                    log.warning("对话接口鉴权失效（%s），开始退避：轮询间隔 %.0fs。"
+                    log.warning("对话接口鉴权失效（%s），开始退避：下次 %.0fs 后重试。"
                                 "需要在 WebUI 重新扫码登录。", e, delay)
-                elif self._fail in (5, 20):
-                    log.warning("鉴权仍未恢复（连续 %d 次），当前间隔 %.0fs", self._fail, delay)
+                elif self._fail in (5, 20, 60):
+                    log.warning("鉴权仍未恢复（连续 %d 次），当前间隔 %.0fs",
+                                self._fail, delay)
             except Exception as e:
                 self._fail += 1
                 if self._fail <= 3:
                     log.warning("轮询异常: %s", e)
-                delay = min(30.0, max(self.poll_sec, self.poll_sec * (2 ** min(self._fail, 5))))
+                delay = min(60.0, max(self.poll_sec, 2.0 * (2 ** min(self._fail, 5))))
             await asyncio.sleep(delay)
 
     def _delay(self):

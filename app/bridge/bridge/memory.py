@@ -57,6 +57,7 @@ class Memory:
         self.top_skips = int(m.get("top_skips") or 3)
         self._lock = threading.Lock()
         self._con = None
+        self._ckpt_at = 0.0        # 上次 WAL 合并时间
         self._last = None          # 最近一次 play：{"tid","name","artist","ts"}
         if self.enabled:
             self._init()
@@ -188,8 +189,34 @@ class Memory:
                      d.get("genre", ""), action, time.time()))
                 con.commit()
                 self._prune(con)
+                self._maybe_checkpoint(con)
         except Exception as e:
             log.debug("写播放事件失败：%s", e)
+
+    def _maybe_checkpoint(self, con=None):
+        """WAL 只增不减，长期跑会把 -wal 撑到几 MB（2026-12-09 实测 4 MB）。
+
+        写入后顺手看一眼 -wal 大小，超过 2 MB 且距上次合并超过 10 分钟就
+        TRUNCATE 一次。只在写入路径调用，空闲时不占 IO。
+        """
+        try:
+            if time.time() - self._ckpt_at < 600:
+                return
+            wal = (self.path or "") + "-wal"
+            if not os.path.exists(wal):
+                return
+            if os.path.getsize(wal) < 2 * 1024 * 1024:
+                return
+            c = con or self._conn()
+            # _prune 的 delete 会开隐式写事务且没提交；在事务里做 checkpoint
+            # 会直接抛 "database table is locked"，所以先落盘再合并。
+            if c.in_transaction:
+                c.commit()
+            c.execute("pragma wal_checkpoint(truncate)")
+            self._ckpt_at = time.time()
+            log.info("记忆库 WAL 已合并（%s）", wal)
+        except Exception as e:                        # noqa: BLE001
+            log.debug("WAL 合并跳过：%s", e)
 
     def _bump(self, kind, key, delta):
         key = (key or "").strip()
