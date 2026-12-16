@@ -4614,7 +4614,7 @@
   }
 
   // ================= 定时 =================
-  const SD = { items: [], scenes: [], edit: null, busy: '' };
+  const SD = { items: [], scenes: [], playlists: [], edit: null, busy: '' };
 
   const SD_KINDS = [
     ['daily', '每天'],
@@ -4623,6 +4623,11 @@
   ];
   const SD_ACTS = [
     ['play', '播放'],
+    ['pause', '暂停播放'],
+    ['resume', '继续播放'],
+    ['next', '下一首'],
+    ['prev', '上一首'],
+    ['mode', '播放模式'],
     ['stop', '停止播放'],
     ['scene', '执行场景'],
     ['say', '播报一句'],
@@ -4658,9 +4663,21 @@
     const type = a.type || 'play';
     if (type === 'play') {
       const tgt = a.target || 'daily';
-      const opts = [['daily', '每日推荐'], ['local', '本地曲库'], ['online', '在线搜'], ['history', '上次那首']]
+      const opts = [['daily', '每日推荐'], ['playlist', '飞牛歌单'], ['local', '本地曲库'], ['online', '在线搜'], ['history', '上次那首']]
         .map(([v, n]) => `<option value="${v}"${tgt === v ? ' selected' : ''}>${n}</option>`).join('');
       let extra = '';
+      if (tgt === 'playlist') {
+        const cur = a.name || '';
+        const popts = SD.playlists.length
+          ? SD.playlists.map((pl) => `<option value="${esc(pl.name)}"${cur === pl.name ? ' selected' : ''}>${esc(pl.name)}${pl.count ? `（${pl.count}首）` : ''}</option>`).join('')
+          : '<option value="">（歌单读取中…）</option>';
+        const mopts = [['seq', '顺序'], ['shuffle', '随机'], ['loop', '单曲循环']]
+          .map(([v, n]) => `<option value="${v}"${(a.mode || 'seq') === v ? ' selected' : ''}>${n}</option>`).join('');
+        extra = `<div class="grid2">
+          <label class="field"><span>哪个歌单</span><select class="select" id="sd-f-plname">${popts}</select></label>
+          <label class="field"><span>播放模式</span><select class="select" id="sd-f-mode">${mopts}</select></label>
+        </div>`;
+      }
       if (tgt === 'local' || tgt === 'online') {
         extra = `<label class="field"><span>搜什么</span>
           <input class="input" id="sd-f-query" value="${esc(a.query || '')}" placeholder="歌手或歌名，留空＝全部"></label>`;
@@ -4670,6 +4687,11 @@
           <label class="field"><span>音量（可空）</span>
             <input class="input" id="sd-f-volume" type="number" min="0" max="100" value="${a.volume || ''}" placeholder="不改"></label>
         </div>${extra}`;
+    }
+    if (type === 'mode') {
+      const mopts = [['seq', '顺序'], ['shuffle', '随机'], ['loop', '单曲循环']]
+        .map(([v, n]) => `<option value="${v}"${(a.mode || 'seq') === v ? ' selected' : ''}>${n}</option>`).join('');
+      return `<label class="field"><span>切到哪种模式</span><select class="select" id="sd-f-mode">${mopts}</select></label>`;
     }
     if (type === 'scene') {
       const cur = a.phrase || '';
@@ -4736,12 +4758,14 @@
   }
 
   async function sdLoad() {
-    const [r, sc] = await Promise.all([
+    const [r, sc, pl] = await Promise.all([
       api('/proxy/bridge/api/schedules'),
       api('/proxy/bridge/api/scenes').catch(() => null),
+      xiApi('/api/online/playlists', {}).catch(() => null),
     ]);
     SD.items = (r && r.ok && r.items) ? r.items : [];
     SD.scenes = (sc && sc.ok && sc.items) ? sc.items : [];
+    SD.playlists = (pl && pl.ok && pl.playlists) ? pl.playlists : [];
     sdPaint();
   }
 
@@ -4789,9 +4813,14 @@
     }
     if (id === 'sd-f-target') {
       SD.edit.action.target = t.value;
-      if (t.value === 'local' || t.value === 'online') sdPaint();
+      if (t.value === 'playlist' && !SD.edit.action.name && SD.playlists.length) {
+        SD.edit.action.name = SD.playlists[0].name;
+      }
+      sdPaint();
       return;
     }
+    if (id === 'sd-f-plname') { SD.edit.action.name = t.value; return; }
+    if (id === 'sd-f-mode') { SD.edit.action.mode = t.value; return; }
   }
 
   function sdInput(e) {
@@ -4825,9 +4854,14 @@
       if (ed.kind === 'once' && ed.date) body.date = ed.date;
     }
     const a = ed.action || {};
-    if (a.type === 'play' && (a.target === 'local' || a.target === 'online')
+    if (a.type === 'play' && a.target === 'online'
         && !String(a.query || '').trim()) {
       toast('要放什么没填', true);
+      return;
+    }
+    if (a.type === 'play' && a.target === 'playlist'
+        && !String(a.name || '').trim()) {
+      toast('先选一个歌单', true);
       return;
     }
     if (a.type === 'scene' && !String(a.phrase || '').trim()) {

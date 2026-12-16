@@ -1,5 +1,5 @@
 appname               = xiaoai-console
-version               = 1.7.1
+version               = 1.7.2
 display_name          = 小爱音响控制台
 desc                  = 装完即用：安装时自带小爱桥接容器（本地曲库播放 · 唤醒词 · 固定指令 · OpenClaw 语音通道）与控制台，无需再手工部署。
 platform              = all
@@ -12,4 +12,4 @@ os_min_version        = 0.9.0
 desktop_uidir         = ui
 desktop_applaunchname = xiaoai-console.main
 ctl_stop              = true
-changelog             = 1.7.1 概览问候语改为音响主题：放歌时「音乐响起来了」、待命时「音箱待命，随时点歌」。含 1.7.0 界面重构全部内容。
+changelog             = 1.7.2 定时动作扩充：播放来源新增「飞牛歌单」（下拉选歌单+播放模式）；动作新增暂停/继续/下一首/上一首/播放模式；修复本地曲库留空被拦。含 1.7.0 界面重构全部内容。

@@ -31,8 +31,8 @@ TICK = 15.0             # 循环间隔（秒）
 ONCE_GRACE = 300        # 一次性任务错过超过 5 分钟就不补了（起床闹钟 8 点补没意义）
 BUSY_WAIT = 300         # 正在处理语音指令时最多等 5 分钟再执行
 
-ACTION_TYPES = ("play", "stop", "scene", "say", "volume")
-PLAY_TARGETS = ("daily", "local", "online", "history")
+ACTION_TYPES = ("play", "stop", "pause", "resume", "next", "prev", "mode", "scene", "say", "volume")
+PLAY_TARGETS = ("daily", "playlist", "local", "online", "history")
 
 
 def _now_hhmm():
@@ -102,6 +102,8 @@ def action_text(a):
         tgt = a.get("target") or "local"
         if tgt == "daily":
             what = "每日推荐"
+        elif tgt == "playlist":
+            what = "歌单「%s」" % (a.get("name") or "我喜欢的音乐")
         elif tgt == "history":
             what = "上次那首"
         elif tgt == "online":
@@ -112,6 +114,16 @@ def action_text(a):
         return "播放 %s%s" % (what, "（音量 %d）" % int(vol) if vol else "")
     if typ == "stop":
         return "停止播放"
+    if typ == "pause":
+        return "暂停播放"
+    if typ == "resume":
+        return "继续播放"
+    if typ == "next":
+        return "下一首"
+    if typ == "prev":
+        return "上一首"
+    if typ == "mode":
+        return "播放模式：%s" % ({"seq": "顺序", "shuffle": "随机", "loop": "单曲循环"}.get(a.get("mode"), a.get("mode") or "顺序"))
     if typ == "scene":
         return "执行场景「%s」" % (a.get("phrase") or "")
     if typ == "say":
@@ -189,7 +201,7 @@ class Schedules:
             if tgt not in PLAY_TARGETS:
                 return {"ok": False, "error": "不认识的播放来源：%s" % tgt}
             act["target"] = tgt
-            if tgt in ("local", "online") and not str(act.get("query") or "").strip():
+            if tgt == "online" and not str(act.get("query") or "").strip():
                 return {"ok": False, "error": "要播什么没说（query 为空）"}
         if act["type"] == "scene" and not str(act.get("phrase") or "").strip():
             return {"ok": False, "error": "要执行哪个场景没说"}
@@ -434,6 +446,22 @@ class Scheduler:
             elif typ == "stop":
                 await br.player.stop("定时停止")
                 note = "已停止播放"
+            elif typ == "pause":
+                await br.player.pause("定时暂停")
+                note = "已暂停"
+            elif typ == "resume":
+                r = await br.player.resume("定时继续")
+                ok = bool((r or {}).get("ok", True)) if isinstance(r, dict) else True
+                note = "已继续播放"
+            elif typ == "next":
+                await br.player.next()
+                note = "下一首"
+            elif typ == "prev":
+                await br.player.prev()
+                note = "上一首"
+            elif typ == "mode":
+                await br.player.set_mode(act.get("mode") or "seq")
+                note = "模式已切换"
             elif typ == "scene":
                 sc = br.scenes.get(act.get("phrase"))
                 if not sc:
@@ -480,6 +508,13 @@ class Scheduler:
             r = await online_daily(br, act.get("mode") or "seq")
             return {"ok": bool(r.get("ok")), "note": "每日推荐 %s 首" % r.get("count", ""),
                     "error": r.get("error")}
+        if tgt == "playlist":
+            from .llmtools import online_playlist
+            r = await online_playlist(br, str(act.get("name") or ""),
+                                      act.get("mode") or "seq")
+            return {"ok": bool(r.get("ok")),
+                    "note": "歌单「%s」%s 首" % (act.get("name") or "我喜欢的音乐", r.get("count", "")),
+                    "error": r.get("error") or r.get("spoken")}
         if tgt == "history":
             it = br.playlog.last() if getattr(br, "playlog", None) else None
             if not it:
