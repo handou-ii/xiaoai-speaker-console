@@ -276,7 +276,7 @@
     $('view').innerHTML = `
       <div class="hero">
         <div>
-          <h2>${greeting()}，<span id="hero-sum">正在看看家里…</span></h2>
+          <h2>${greeting()}，<span id="hero-sum">音箱准备中…</span></h2>
           <p id="hero-sub">喊一声「小爱同学」，或者在这里点歌、调灯、问天气。</p>
           <div class="hero-tags">
             <span class="hero-tag">账号 <b id="hero-mi">—</b></span>
@@ -593,7 +593,7 @@
     $('r-oc-gw').textContent = a.base_url ? `模型网关 · ${a.base_url}` : '模型网关 · 会话 · MCP 工具';
 
     const setT = (id, v) => { const el = $(id); if (el) el.textContent = v; };
-    setT('hero-sum', on === total ? '家里一切正常' : (on ? '有服务没在线' : '服务都离线了'));
+    setT('hero-sum', pl.title ? '音乐响起来了' : (on === total ? '音箱待命，随时点歌' : (on ? '有服务没在线' : '服务都离线了')));
     setT('hero-sub', pl.title
       ? `正在播放：${pl.artist || '未知'} · ${pl.title}`
       : (devOk ? `${dev.name || '音箱'}待命中，喊一声「小爱同学」就能点歌、调灯、问天气。` : '音箱离线，先去账号页看看登录状态。'));
