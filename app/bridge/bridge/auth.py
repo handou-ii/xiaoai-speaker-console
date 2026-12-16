@@ -51,6 +51,27 @@ PROBE_EVERY = 900             # 每 15 分钟探一次活
 DEAD_AFTER = 3                # 同一份 passToken 被拒 3 次即拉黑，不再重试
 BACKUP_KEEP = 5               # 已轮换掉的根凭据，留最近 5 份给下一个进程冷启动
 
+# 固定设备指纹（2026-12-16）：miservice 每次 serviceLogin 都随机换 UA，
+# 扫码登录那边也是每次随机。passToken 是绑设备指纹的长期凭据，指纹一直
+# 漂移只会招风控、缩短它的寿命。这里与 mi_login._ua() 用同一个固定串，
+# 让扫码签发、续期、mina 请求看起来始终是同一台设备。
+FIXED_UA = (
+    "Android-15-11.0.701-Xiaomi-23046RP50C-OS2.0.212.0.VMYCNXM-"
+    "A3F90C1E7B4D28F6A1C05E93B7D42F86C19A5E07-CN-"
+    "5E81B3D7A09C42F68D1E5B307A9C4F62-C47A09E2B65D183F9A02C7E54B8D3160-"
+    "SmartHome-MI_APP_STORE-"
+    "71D5A8C03F96B24E6A1D807C3F95B2E48A6C01D7|"
+    "E209B7D41A85C63F0D92E7B518A4C06F3D81A295|xK9pQ2mZ8vL4nR7t-64"
+)
+
+
+class _FixedUA:
+    """顶替 miservice 的 fake_useragent：.random 永远返回同一个 UA"""
+
+    @property
+    def random(self):
+        return FIXED_UA
+
 
 class Auth:
     # ---------- 失效凭据黑名单 ----------
@@ -135,6 +156,12 @@ class Auth:
         self._last_auth_ok = 0      # 上次登录/续期成功的时间
         self._last_rotate_at = 0    # 上次抓到 passToken 轮换的时间
         self.refresh_needs_login = False
+        # 登录单飞锁（2026-12-16）：巡检续期、401 补救、监听重连、请求被拒
+        # 重登四条路以前能同时进 _try_login，共用一个 cookie jar 还互相
+        # clear()，轮换 cookie 可能在半路被清掉，存下的旧 passToken 随即
+        # 被小米判 70016。所有登录/续期/扫码重载统一过这把锁。
+        self._login_lock = asyncio.Lock()
+        self._login_owner = None    # 当前持锁的 task，防同任务重入死锁
 
     async def start(self):
         self.session = ClientSession()
@@ -300,6 +327,9 @@ class Auth:
             self.cfg.mi.get("password", ""),
             self.token_path,
         )
+        # 固定 UA：miservice 每次 serviceLogin 都随机换，见 FIXED_UA 注释
+        self.account.ua = _FixedUA()
+        self.account.now_ua = FIXED_UA
         self._normalize_token()
         self._adopt_root()          # auth.json 里有、.mi.token 里没有的字段补齐
         # Local token rotation is authoritative here.  miservice's own login
@@ -463,7 +493,21 @@ class Auth:
                 log.warning("规范化 token 落盘失败：%s", e)
 
     async def reload(self):
-        """扫码登录写入新 token 后热生效，不用重启容器"""
+        """扫码登录写入新 token 后热生效，不用重启容器
+
+        与登录/续期共用单飞锁：续期正拿旧凭据跑到一半时扫码重载换掉
+        account 对象，两边会互相覆盖 token。
+        """
+        if self._login_owner is asyncio.current_task():
+            return await self._reload_locked()
+        async with self._login_lock:
+            self._login_owner = asyncio.current_task()
+            try:
+                return await self._reload_locked()
+            finally:
+                self._login_owner = None
+
+    async def _reload_locked(self):
         self._new_account()
         self.mina = MiNAService(self.account)
         pt = str((self.account.token or {}).get("passToken") or "")
@@ -683,6 +727,15 @@ class Auth:
             pass
 
         resp = await acc._serviceLogin(f"serviceLogin?sid={sid}&_json=true")
+        # serviceLogin 响应的 Set-Cookie 只落在 cookie jar 里（miservice 不
+        # 返回）。登录前刚清过 jar，此刻 jar 里的就是这一跳种下的，先快照，
+        # 后面回调每一跳的新值再覆盖它——顺序即新旧，最新者胜。
+        jar = {}
+        try:
+            for c in acc.session.cookie_jar:
+                jar[c.key] = c.value
+        except Exception:
+            pass
         code = resp.get("code")
         if code != 0:
             # 70016 = passToken 被服务端判死。必须记账，否则会无限重试
@@ -704,14 +757,19 @@ class Auth:
         nsec = "nonce=" + str(resp["nonce"]) + "&" + ssecurity
         sign = base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode()
         location = resp["location"]
-        # 位置 2：回调响应的 Set-Cookie（含 clientSign 的 GET）
+        # 位置 2：回调每一跳的 Set-Cookie（含 clientSign 的 GET）。
+        # 旧实现只读最终响应的 r.cookies，再用 setdefault 从 cookie jar
+        # 补——中间重定向跳种下的新 passToken 可能被 jar 里的旧值盖住，
+        # 这正是"轮换从没抓到过"的嫌疑点（2026-12-16）。现在按
+        # history（旧→新）+ 最终响应顺序逐跳覆盖，最新者胜。
         url = location + ("&" if "?" in location else "?") + "clientSign=" + quote(sign)
         service_token = ""
-        jar = {}
         try:
             async with acc.session.get(url) as r:
-                for key, morsel in r.cookies.items():
-                    jar[key] = morsel.value if hasattr(morsel, "value") else str(morsel)
+                for resp_hop in list(r.history) + [r]:
+                    for key, morsel in resp_hop.cookies.items():
+                        jar[key] = (morsel.value if hasattr(morsel, "value")
+                                    else str(morsel))
                 if jar.get("serviceToken"):
                     service_token = jar["serviceToken"]
                 else:                                  # 少数情况下走 body
@@ -721,12 +779,14 @@ class Auth:
         except Exception as e:
             log.warning("取 serviceToken 回调异常：%s", e)
             service_token = ""
-        # session jar 里也可能有值（follow redirect 时种下的）
+        # cookie jar 兜底：只补前面没收到的键，绝不覆盖已收到的新值
         try:
             for c in acc.session.cookie_jar:
                 jar.setdefault(c.key, c.value)
         except Exception:
             pass
+        # 只记 cookie 名不记值：下次再掉线时能直接看出小米到底下发了什么
+        log.info("续期回调 cookie：%s", ",".join(sorted(jar)) or "无")
         if not service_token:
             return "fail", "回调里没有 serviceToken"
 
@@ -734,6 +794,9 @@ class Auth:
         for k in ("passToken", "cUserId", "userId", "yetAnotherServiceToken"):
             v = jar.get(k) or ""
             if not v:
+                continue
+            if k == "passToken" and v == old_pt and tok.get(k) not in ("", v):
+                # jar 里是旧值回声，响应体已经给了新值，别把轮换冲掉
                 continue
             if k == "userId":
                 tok["userId"] = v
@@ -892,7 +955,30 @@ class Auth:
         return changed
 
     async def _try_login(self, sid=SID):
-        """尝试登录一次
+        """登录单飞入口（2026-12-16）：同一时刻只允许一轮登录/续期。
+
+        排队等锁的调用如果发现等锁期间已经有人续成功，直接复用结果，
+        不再多跑一轮 serviceLogin——每多跑一轮就多一次轮换风险。
+        同一 task 重入（续期中途探活触发 relogin）直接返回 False，
+        避免自锁死。
+        """
+        task = asyncio.current_task()
+        if self._login_owner is task:
+            log.debug("登录重入已拦截（同一 task）")
+            return False
+        queued_at = time.time()
+        async with self._login_lock:
+            if (self._last_auth_ok > queued_at and self.has_service_token):
+                log.info("等锁期间已有人续期成功，跳过重复登录")
+                return True
+            self._login_owner = task
+            try:
+                return await self._try_login_locked(sid)
+            finally:
+                self._login_owner = None
+
+    async def _try_login_locked(self, sid=SID):
+        """尝试登录一次（持锁调用，见 _try_login）
 
         2026-11-25 起不再写 .mi.token.bak：它的作用是「内存被清空时兜底」，
         但这个文件永远等于当前值（每次进来就是 cp 当前文件），根本救不回旧凭据，

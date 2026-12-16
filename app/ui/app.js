@@ -184,11 +184,138 @@
     setLed(document.querySelector('[data-dot="account"]'), (state.mi && state.mi.logged_in) ? 'ok' : 'bad');
     setLed(document.querySelector('[data-dot="xiaoai"]'), devOk ? 'ok' : 'bad');
     setLed(document.querySelector('[data-dot="openclaw"]'), gwOn ? (gwOk ? 'ok' : 'bad') : '');
+    paintPlayerbar();
+  }
+
+  const PB = { playing: false, pos: 0, dur: 0, basePos: 0, baseAt: 0,
+               dragging: false, dragPos: null, mode: 'seq', queueOpen: false };
+  const PB_MODES = [['seq', '顺序'], ['shuffle', '随机'], ['loop', '循环']];
+
+  function pbFmt(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+  }
+
+  function pbPaintProgress() {
+    const bar = $('pb-bar');
+    if (!bar) return;
+    const sec = (PB.dragging && PB.dragPos != null) ? PB.dragPos : PB.pos;
+    const ratio = PB.dur > 0 ? Math.min(1, Math.max(0, sec / PB.dur)) : 0;
+    bar.style.width = (ratio * 100) + '%';
+    const knob = $('pb-knob');
+    if (knob) knob.style.left = (ratio * 100) + '%';
+    const t = $('pb-time');
+    if (t) t.textContent = PB.dur > 0 ? `${pbFmt(sec)} / ${pbFmt(PB.dur)}` : '';
+  }
+
+  function pbPaintPlayBtn() {
+    const btn = $('pb-play');
+    if (!btn) return;
+    btn.innerHTML = icon(PB.playing ? I.pause : I.play, 17);
+    btn.title = PB.playing ? '暂停' : '播放';
+    const bar = $('playerbar');
+    if (bar) bar.dataset.playing = PB.playing ? '1' : '';
+  }
+
+  function paintPlayerbar() {
+    const bar = $('playerbar');
+    if (!bar) return;
+    const st = state.st || {};
+    const pl = st.player || {};
+    const dev = st.device || {};
+    if (!pl.title) { bar.hidden = true; $('pb-queue').hidden = true; PB.queueOpen = false; return; }
+    bar.hidden = false;
+    $('pb-title').textContent = pl.title;
+    $('pb-sub').textContent = [pl.artist, dev.name || '音箱'].filter(Boolean).join(' · ');
+    PB.playing = !!pl.playing;
+    PB.dur = Number(pl.dur || 0);
+    PB.basePos = Number(pl.pos || 0);
+    PB.baseAt = Date.now();
+    if (!PB.dragging) PB.pos = PB.basePos;
+    if (pl.mode) PB.mode = pl.mode;
+    const modeBtn = $('pb-mode');
+    if (modeBtn) modeBtn.textContent = (PB_MODES.find((m) => m[0] === PB.mode) || PB_MODES[0])[1];
+    const vol = $('pb-volume');
+    if (vol && typeof dev.volume === 'number' && document.activeElement !== vol) {
+      vol.value = dev.volume;
+      vol.style.setProperty('--fill', dev.volume + '%');
+    }
+    pbPaintPlayBtn();
+    pbPaintProgress();
+  }
+
+  async function pbLoadQueue() {
+    let d = null;
+    try { d = await api('/proxy/bridge/api/queue'); } catch (e) { d = null; }
+    const box = $('pb-queue-list');
+    if (!box) return;
+    const list = (d && d.queue) || [];
+    $('pb-qcount').textContent = list.length ? list.length + ' 首' : '';
+    box.innerHTML = list.length ? list.map((t) => `
+      <div class="row click ${t.current ? 'cur' : ''}" data-idx="${t.index}">
+        <span class="idx">${t.current ? '▶' : t.index + 1}</span>
+        <span class="name">${esc(t.name)}</span>
+        <span class="sub">${esc(t.artist || '')}</span>
+      </div>`).join('') : '<div class="empty">队列为空</div>';
+    const cur = box.querySelector('.row.cur');
+    if (cur) cur.scrollIntoView({ block: 'center' });
   }
 
   // ---------------- 概览 ----------------
+  function greeting() {
+    const h = new Date().getHours();
+    if (h < 6) return '夜深了';
+    if (h < 9) return '早上好';
+    if (h < 12) return '上午好';
+    if (h < 14) return '中午好';
+    if (h < 18) return '下午好';
+    return '晚上好';
+  }
+
   function renderOverview() {
     $('view').innerHTML = `
+      <div class="hero">
+        <div>
+          <h2>${greeting()}，<span id="hero-sum">正在看看家里…</span></h2>
+          <p id="hero-sub">喊一声「小爱同学」，或者在这里点歌、调灯、问天气。</p>
+          <div class="hero-tags">
+            <span class="hero-tag">账号 <b id="hero-mi">—</b></span>
+            <span class="hero-tag">桥接 <b id="hero-lat">—</b></span>
+            <span class="hero-tag">曲库 <b id="hero-tracks">—</b></span>
+            <span class="hero-tag">已运行 <b id="hero-uptime">—</b></span>
+          </div>
+        </div>
+        <div class="hero-speaker" aria-hidden="true"></div>
+      </div>
+
+      <div class="sec-head"><b>家里的设备</b><span>点任意磁贴进入对应页面</span></div>
+      <div class="tiles">
+        <button class="tile" type="button" data-go="xiaoai">
+          <span class="ic" style="background:#fff0e4;color:#ff6900">${icon('<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>', 19)}</span>
+          <b id="tile-dev-name">客厅音箱</b><span>小爱音响</span><span class="st" id="tile-dev-st">—</span>
+        </button>
+        <button class="tile" type="button" data-go="mijia">
+          <span class="ic" style="background:#fff6da;color:#e0a100">${icon('<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 1 3.5 10.9c-.7.5-1 1.2-1 2.1h-5c0-.9-.3-1.6-1-2.1A6 6 0 0 1 12 3z"/>', 19)}</span>
+          <b>米家设备</b><span>灯光与电器</span><span class="st">点一下就能动</span>
+        </button>
+        <button class="tile" type="button" data-go="fnmusic">
+          <span class="ic" style="background:#e7f0ff;color:#4285f4">${icon('<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>', 19)}</span>
+          <b>飞牛音乐</b><span>本地曲库</span><span class="st" id="tile-lib-st">—</span>
+        </button>
+        <button class="tile" type="button" data-go="model">
+          <span class="ic" style="background:#e9f7ee;color:#2ea36b">${icon('<path d="M12 3l2 5 5 .7-3.6 3.5.9 5.1L12 14.8l-4.3 2.5.9-5.1L5 8.7 10 8z"/>', 19)}</span>
+          <b>AI模型</b><span>后端与会话</span><span class="st" id="tile-model-st">—</span>
+        </button>
+      </div>
+
+      <div class="sec-head"><b>常用入口</b><span>一键直达</span></div>
+      <div class="entries">
+        <button class="entry" type="button" data-go="mijia">${icon('<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 1 3.5 10.9c-.7.5-1 1.2-1 2.1h-5c0-.9-.3-1.6-1-2.1A6 6 0 0 1 12 3z"/>', 16)}调灯调电器</button>
+        <button class="entry" type="button" data-go="fnmusic">${icon('<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>', 16)}点歌到音箱</button>
+        <button class="entry" type="button" data-go="xiaoai">${icon('<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>', 16)}播报与唤醒词</button>
+        <button class="entry" type="button" data-go="account">${icon('<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 5-6 8-6s6.5 2 8 6"/>', 16)}账号状态</button>
+      </div>
+
       <div class="kpis">
         <div class="kpi">
           <span class="kpi-label">在线服务</span>
@@ -464,6 +591,20 @@
     $('r-oc-model').title = state.backendModel || '';
     $('r-oc-lat').textContent = a.last_ms ? `${a.last_ms} ms` : '—';
     $('r-oc-gw').textContent = a.base_url ? `模型网关 · ${a.base_url}` : '模型网关 · 会话 · MCP 工具';
+
+    const setT = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+    setT('hero-sum', on === total ? '家里一切正常' : (on ? '有服务没在线' : '服务都离线了'));
+    setT('hero-sub', pl.title
+      ? `正在播放：${pl.artist || '未知'} · ${pl.title}`
+      : (devOk ? `${dev.name || '音箱'}待命中，喊一声「小爱同学」就能点歌、调灯、问天气。` : '音箱离线，先去账号页看看登录状态。'));
+    setT('hero-mi', mi.logged_in ? '已登录' : (mi.reachable ? '未登录' : '读不到'));
+    setT('hero-lat', brOk ? `${p.ms} ms` : '不可达');
+    setT('hero-tracks', `${fmtNum(lib.count)} 首`);
+    setT('hero-uptime', en.uptime ? fmtUptime(en.uptime) : '—');
+    setT('tile-dev-name', dev.name || '客厅音箱');
+    setT('tile-dev-st', devOk ? `在线${typeof dev.volume === 'number' ? ' · 音量 ' + dev.volume : ''}` : '离线');
+    setT('tile-lib-st', `${fmtNum(lib.count)} 首`);
+    setT('tile-model-st', model || '未配置');
 
     paintChrome();
   }
@@ -2278,6 +2419,7 @@
               <div class="btnrow" style="margin-bottom:4px">
                 <button class="btn primary small" id="ac-qr-start" type="button">扫码登录</button>
                 <button class="btn ghost small" id="ac-pwd-toggle" type="button">账号密码</button>
+                <button class="btn ghost small" id="ac-refresh" type="button">立即续期</button>
               </div>
 
               <div class="qr-wrap" id="ac-qr" hidden>
@@ -2351,6 +2493,24 @@
     const on = $('ac-devf-online');
     if (on) on.classList.toggle('bad', !dev.online);
     set('ac-devf-vol', typeof dev.volume === 'number' ? dev.volume : '—');
+  }
+
+  async function miRefreshNow() {
+    const btn = $('ac-refresh');
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '续期中…';
+    try {
+      const d = await api('/proxy/bridge/api/mi/refresh', {});
+      if (!d.ok) throw new Error(d.error || '续期失败');
+      toast('续期成功，Token 已更新');
+      miPaint();
+    } catch (err) {
+      toast('续期失败：' + err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
   }
 
   let miQrTimer = null;
@@ -2527,6 +2687,7 @@
       if (!box.hidden && !$('ac-account').value) $('ac-account').focus();
     };
     $('ac-pwd-btn').onclick = miPwdLogin;
+    $('ac-refresh').onclick = miRefreshNow;
     $('ac-dev-refresh').onclick = miDevices;
     paintProviders();
     $('ac-dev-list').onclick = async (e) => {
@@ -5242,6 +5403,94 @@
       };
     });
     $('btn-refresh').onclick = refreshCurrent;
+    const pbAct = async (path, body) => {
+      try { await api('/proxy/bridge' + path, body || {}); } catch (e) { /* 状态轮询会纠正 */ }
+      setTimeout(() => loadState().then(paintChrome), 600);
+    };
+    $('pb-prev').onclick = () => pbAct('/api/prev');
+    $('pb-next').onclick = () => pbAct('/api/next');
+    $('pb-play').onclick = () => {
+      const pausing = PB.playing;
+      PB.playing = !pausing;               // 先翻图标，别等轮询
+      PB.basePos = PB.pos;
+      PB.baseAt = Date.now();
+      pbPaintPlayBtn();
+      pbAct(pausing ? '/api/pause' : '/api/resume', pausing ? {} : { manual: true });
+    };
+    $('pb-mode').onclick = () => {
+      const i = PB_MODES.findIndex((m) => m[0] === PB.mode);
+      const next = PB_MODES[(i + 1) % PB_MODES.length];
+      PB.mode = next[0];
+      $('pb-mode').textContent = next[1];
+      pbAct('/api/mode', { mode: next[0] });
+      toast('播放模式：' + next[1]);
+    };
+    let pbVolTimer = null;
+    $('pb-volume').oninput = () => {
+      const v = Number($('pb-volume').value);
+      $('pb-volume').style.setProperty('--fill', v + '%');
+      clearTimeout(pbVolTimer);
+      pbVolTimer = setTimeout(() => pbAct('/api/volume', { volume: v }), 150);
+    };
+    const pbToggleQueue = (open) => {
+      PB.queueOpen = open == null ? !PB.queueOpen : open;
+      $('pb-queue').hidden = !PB.queueOpen;
+      if (PB.queueOpen) pbLoadQueue();
+    };
+    $('pb-list').onclick = () => pbToggleQueue();
+    $('pb-queue-close').onclick = () => pbToggleQueue(false);
+    $('pb-queue-list').onclick = (e) => {
+      const row = e.target.closest('.row[data-idx]');
+      if (!row) return;
+      pbAct('/api/jump', { index: Number(row.dataset.idx) });
+      setTimeout(pbLoadQueue, 800);
+    };
+    // 进度拖动：松手后服务端从那一秒重推（与小爱音响页同一接口）
+    const pbTrack = $('pb-track');
+    if (pbTrack) {
+      const ratioAt = (ev) => {
+        const r = pbTrack.getBoundingClientRect();
+        if (!r.width) return 0;
+        return Math.min(1, Math.max(0, ((ev.clientX || 0) - r.left) / r.width));
+      };
+      const onMove = (ev) => {
+        if (!PB.dragging) return;
+        PB.dragPos = ratioAt(ev) * (PB.dur || 0);
+        pbPaintProgress();
+        ev.preventDefault();
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        if (!PB.dragging) return;
+        PB.dragging = false;
+        pbTrack.classList.remove('drag');
+        const sec = Math.round(PB.dragPos || 0);
+        PB.dragPos = null;
+        PB.pos = sec; PB.basePos = sec; PB.baseAt = Date.now();
+        pbPaintProgress();
+        pbAct('/api/seek', { sec });
+      };
+      pbTrack.addEventListener('pointerdown', (ev) => {
+        if (!PB.dur) return;
+        if (ev.button != null && ev.button !== 0) return;
+        ev.preventDefault();
+        PB.dragging = true;
+        pbTrack.classList.add('drag');
+        PB.dragPos = ratioAt(ev) * (PB.dur || 0);
+        pbPaintProgress();
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp, { once: true });
+        window.addEventListener('pointercancel', onUp, { once: true });
+      });
+    }
+    setInterval(() => {
+      loadState().then(() => { paintPlayerbar(); if (PB.queueOpen) pbLoadQueue(); });
+    }, 5000);
+    setInterval(() => {
+      if (PB.dragging || !PB.playing || !PB.dur) return;
+      PB.pos = Math.min(PB.basePos + (Date.now() - PB.baseAt) / 1000, PB.dur);
+      pbPaintProgress();
+    }, 500);
     $('btn-about').onclick = gotoAbout;
     $('btn-update').onclick = () => {
       if (updTarget(UPD.info)) updOpen();

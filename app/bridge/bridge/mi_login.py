@@ -31,14 +31,17 @@ _TIMEOUT = 60
 
 
 def _ua():
-    """每次登录换一个机型串，减少被 passport 判定为同一客户端的概率"""
-    h = lambda n: "".join(random.choices("0123456789ABCDEF", k=n))
-    part = lambda n: "".join(random.choices(
-        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-", k=n))
+    """固定机型串（2026-12-16 改）：以前每次调用都随机生成，连同一次扫码
+    流程里 bootstrap 和长轮询都是两个 UA。passToken 绑设备指纹，指纹
+    一直漂移只会招风控、缩短寿命。与 auth.FIXED_UA 保持同一个串，让
+    扫码签发、续期、mina 请求始终是同一台"设备"。"""
     return (
         "Android-15-11.0.701-Xiaomi-23046RP50C-OS2.0.212.0.VMYCNXM-"
-        f"{h(40)}-CN-{h(32)}-{h(32)}-SmartHome-MI_APP_STORE-"
-        f"{h(40)}|{h(40)}|{part(16)}-64"
+        "A3F90C1E7B4D28F6A1C05E93B7D42F86C19A5E07-CN-"
+        "5E81B3D7A09C42F68D1E5B307A9C4F62-C47A09E2B65D183F9A02C7E54B8D3160-"
+        "SmartHome-MI_APP_STORE-"
+        "71D5A8C03F96B24E6A1D807C3F95B2E48A6C01D7|"
+        "E209B7D41A85C63F0D92E7B518A4C06F3D81A295|xK9pQ2mZ8vL4nR7t-64"
     )
 
 
@@ -159,20 +162,29 @@ class MiLogin:
             loc = data.get("location") or ""
             nonce, ssecurity = data.get("nonce"), data.get("ssecurity")
             service_token = ""
+            hop_cookies = {}
             if loc and nonce and ssecurity:
-                ssecurity, service_token = await self._token_from_location(
-                    loc, nonce, ssecurity, headers)
+                ssecurity, service_token, hop_cookies = \
+                    await self._token_from_location(
+                        loc, nonce, ssecurity, headers)
             if not service_token and loc:
                 async with self._session.get(loc, headers=headers) as r:
                     await r.read()
             cookies = {c.key: c.value for c in self._session.cookie_jar}
+            # 回调每一跳的 Set-Cookie 最新者胜：轮换后的 passToken 可能只
+            # 出现在中间跳，cookie jar 里同名多域的旧值不能盖掉它
+            cookies.update(hop_cookies)
             service_token = (service_token or cookies.get("serviceToken")
                              or data.get("serviceToken") or "")
             if not service_token:
                 # 兜底：拿刚扫出来的 passToken 让 miservice 再换一次
                 log.warning("签名回调没换到 serviceToken，改用 passToken 换取（cookie: %s）",
                             ",".join(cookies.keys()) or "无")
-                ssecurity, service_token = await self._mint_service_token(cookies)
+                ssecurity, service_token, minted_pt = \
+                    await self._mint_service_token(cookies)
+                if minted_pt:
+                    # 换取过程中小米可能轮换了 passToken，以最新为准落盘
+                    cookies["passToken"] = minted_pt
             token = self._build_token(data, cookies, ssecurity, service_token)
             self._save_token(token)
             self.user_id = token.get("userId", "")
@@ -198,9 +210,15 @@ class MiLogin:
         nsec = f"nonce={nonce}&{ssecurity}"
         sign = base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode()
         url = loc + ("&" if "?" in loc else "?") + "clientSign=" + quote(sign)
+        hop_cookies = {}
         async with self._session.get(url, headers=headers) as r:
-            st = r.cookies.get("serviceToken")
-            st = st.value if hasattr(st, "value") else (st or "")
+            # 每一跳的 Set-Cookie 都收，顺序旧→新，最新者胜
+            for resp_hop in list(r.history) + [r]:
+                for key, morsel in resp_hop.cookies.items():
+                    hop_cookies[key] = (morsel.value
+                                        if hasattr(morsel, "value")
+                                        else str(morsel))
+            st = hop_cookies.get("serviceToken") or ""
             if not st:
                 text = await r.text()
                 m = re.search(r'"serviceToken"\s*:\s*"([^"]+)"', text or "")
@@ -208,8 +226,9 @@ class MiLogin:
             else:
                 await r.read()
         if st:
-            log.info("已用 clientSign 换到 serviceToken")
-        return ssecurity, st
+            log.info("已用 clientSign 换到 serviceToken（回调 cookie：%s）",
+                     ",".join(sorted(hop_cookies)) or "无")
+        return ssecurity, st, hop_cookies
 
     async def _mint_service_token(self, cookies):
         """用扫码拿到的 passToken 换 serviceToken
@@ -232,6 +251,9 @@ class MiLogin:
         device_id = ((cookies.get("deviceId") or "").strip().upper()
                      or "".join(random.choices("0123456789ABCDEF", k=16)))
         acc = MiAccount(self._session, "", "", None)
+        # 固定 UA，与扫码流程和后续续期保持同一设备指纹
+        acc.ua = type("FixedUA", (), {"random": _ua()})()
+        acc.now_ua = _ua()
         acc.token = {
             "deviceId": device_id,
             "userId": cookies.get("userId") or "",
@@ -246,7 +268,8 @@ class MiLogin:
         if not service_token:
             raise RuntimeError("换到的 serviceToken 为空")
         log.info("passToken 换取 serviceToken 成功（miservice）")
-        return ssecurity, service_token
+        # miservice 登录可能轮换 passToken 并写回 acc.token，带回去落盘
+        return ssecurity, service_token, str(acc.token.get("passToken") or "")
 
     async def _mint_by_hand(self, headers):
         """老的手工换取流程，仅在 miservice 不可用时兜底"""
@@ -271,7 +294,7 @@ class MiLogin:
             st = (await r.text()).strip()
         if not st:
             raise RuntimeError("serviceToken 为空")
-        return ss, st
+        return ss, st, ""
 
     def _build_token(self, data, cookies, ssecurity="", service_token=""):
         service_token = service_token or cookies.get("serviceToken") \
@@ -282,10 +305,13 @@ class MiLogin:
             "deviceId": cookies.get("deviceId")
             or "".join(random.choices("0123456789ABCDEF", k=16)),
             "userId": str(data.get("userId") or cookies.get("userId") or ""),
-            "passToken": data.get("passToken") or cookies.get("passToken") or "",
+            # cookies 是回调之后收的，比长轮询 data 里的新：回调若轮换了
+            # passToken，data 里那份已经作废，必须以 cookies 为准
+            # （2026-12-16 修：旧顺序存的可能是出生即作废的凭据）
+            "passToken": cookies.get("passToken") or data.get("passToken") or "",
             # miservice 约定：token[sid] = (ssecurity, serviceToken)
             SID: [ssecurity or data.get("ssecurity", ""), service_token],
-            "cUserId": cookies.get("cUserId", ""),
+            "cUserId": cookies.get("cUserId") or data.get("cUserId", ""),
             "saveTime": int(time.time() * 1000),
         }
         return token
